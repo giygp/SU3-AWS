@@ -28,7 +28,36 @@ su3_sensor_side_t g_su3_sensor[SU3_SENSOR_SIDE_MAX];
 #endif
 char last_saved_ssid[32] = {0};
 char last_saved_passwd[64] = {0};
+/** 已写入 NVS 的 aws_url 缓存：WiFi 重连时仅当值变化才写 flash，避免磨损 */
+char last_saved_aws_url[96] = {0};
 MFPData_t 		g_MFPData_t; 	// MFP数据结构体（间隔时间之类的）
+
+void save_aws_iot_to_nvs(void)
+{
+	nvs_handle h;
+	esp_err_t err;
+
+	if (device_info == NULL) {
+		return;
+	}
+	err = nvs_open("config_cfg", NVS_READWRITE, &h);
+	if (err != ESP_OK) {
+		ESP_LOGE(TAG, "save aws_iot: nvs_open fail %s", esp_err_to_name(err));
+		return;
+	}
+	err = nvs_set_str(h, "aws_iot", device_info->aws_iot);
+	if (err != ESP_OK) {
+		ESP_LOGE(TAG, "save aws_iot: nvs_set_str fail %s", esp_err_to_name(err));
+	} else {
+		err = nvs_commit(h);
+		if (err != ESP_OK) {
+			ESP_LOGE(TAG, "save aws_iot: nvs_commit fail %s", esp_err_to_name(err));
+		} else {
+			ESP_LOGI(TAG, "aws_iot saved: %s", device_info->aws_iot);
+		}
+	}
+	nvs_close(h);
+}
 
 void print_nvs_usage()
 {
@@ -210,8 +239,9 @@ void param_config_init(void)
 	memcpy(device_info->wifi.one_key_config.ssid, MY_WIFI_SSID, strlen(MY_WIFI_SSID));
 	memcpy(device_info->wifi.one_key_config.passwd, MY_WIFI_PASSWD, strlen(MY_WIFI_PASSWD));
 	// AWS IoT endpoint default; config_store_to_flash() overrides from NVS when present
-	memcpy(device_info->wifi.one_key_config.iot_addr, AWS_IOT_ENDPOINT_DEFAULT,
-	       strlen(AWS_IOT_ENDPOINT_DEFAULT));
+	strncpy(device_info->aws_url, MY_AWS_URL, sizeof(device_info->aws_url) - 1U);
+	/* aws_iot 业务标志默认空串，flash 有值时由 config_store_to_flash() 覆盖 */
+	device_info->aws_iot[0] = '\0';
 
 	//5s数据
 	user_5s_sensor_info = (qs_pb_msg_sensor_5sec_info *)malloc(sizeof(qs_pb_msg_sensor_5sec_info));
@@ -256,15 +286,26 @@ void config_store_to_flash(void)
 		memset(out_value, 0, sizeof(out_value));
 		esp_err_t addr_err = nvs_get_str(nvs_config_handler, "aws_url", out_value, &len);
 		if (addr_err == ESP_OK && out_value[0] != '\0') {
-			memset(device_info->wifi.one_key_config.iot_addr, 0, sizeof(device_info->wifi.one_key_config.iot_addr));
-			strncpy(device_info->wifi.one_key_config.iot_addr, out_value,
-			        sizeof(device_info->wifi.one_key_config.iot_addr) - 1U);
+			memset(device_info->aws_url, 0, sizeof(device_info->aws_url));
+			strncpy(device_info->aws_url, out_value, sizeof(device_info->aws_url) - 1U);
 		} else {
 			/* first boot after upgrade: persist the default AWS endpoint */
-			ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "aws_url",
-			                            device_info->wifi.one_key_config.iot_addr));
+			ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "aws_url", device_info->aws_url));
 		}
-		ESP_LOGI(TAG, "aws_url= %s", device_info->wifi.one_key_config.iot_addr);
+		ESP_LOGI(TAG, "aws_url= %s", device_info->aws_url);
+
+		/* aws_iot：flash 无值则置空字符串 */
+		len = sizeof(out_value);
+		memset(out_value, 0, sizeof(out_value));
+		esp_err_t iot_err = nvs_get_str(nvs_config_handler, "aws_iot", out_value, &len);
+		if (iot_err == ESP_OK && out_value[0] != '\0') {
+			memset(device_info->aws_iot, 0, sizeof(device_info->aws_iot));
+			strncpy(device_info->aws_iot, out_value, sizeof(device_info->aws_iot) - 1U);
+		} else {
+			device_info->aws_iot[0] = '\0';
+		}
+		ESP_LOGI(TAG, "aws_iot= %s",
+		         device_info->aws_iot[0] ? device_info->aws_iot : "(empty)");
 
 		size_t snore_param_size = sizeof(snore_parameters_t);
         esp_err_t err = nvs_get_blob(nvs_config_handler, "snore_param",  &device_info->snore->snore_parameters, &snore_param_size);
@@ -282,6 +323,7 @@ void config_store_to_flash(void)
 		// 读取成功后同步到last_saved变量
 		strncpy(last_saved_ssid, device_info->wifi.one_key_config.ssid, sizeof(last_saved_ssid));
 		strncpy(last_saved_passwd, device_info->wifi.one_key_config.passwd, sizeof(last_saved_passwd));
+		strncpy(last_saved_aws_url, device_info->aws_url, sizeof(last_saved_aws_url));
         printf("In common last_saved_ssid = %s\r\n",last_saved_ssid);
 		ESP_LOGI(TAG, "ssid= %s, passwd = %s", device_info->wifi.one_key_config.ssid, device_info->wifi.one_key_config.passwd); 
 //阿里云三元素每次从.bin文件读取，不再从flash读取
@@ -362,7 +404,9 @@ void config_store_to_flash(void)
 		ESP_LOGI(TAG, "nvs config init now... \n");    //esp32 flash中不存在相应参数，将默认参数存入
 		ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "wifiSsid", device_info->wifi.one_key_config.ssid));
 		ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "wifiPasswd", device_info->wifi.one_key_config.passwd));
-		ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "aws_url", device_info->wifi.one_key_config.iot_addr));
+		ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "aws_url", device_info->aws_url));
+		/* aws_iot 随默认值一起写入（首次初始化为空串） */
+		ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "aws_iot", device_info->aws_iot));
 
 
 		ESP_LOGI(TAG, "write default snore param to flash...");
@@ -397,6 +441,7 @@ void config_store_to_flash(void)
 
 	strncpy(last_saved_ssid, device_info->wifi.one_key_config.ssid, sizeof(last_saved_ssid));
 	strncpy(last_saved_passwd, device_info->wifi.one_key_config.passwd, sizeof(last_saved_passwd));
+	strncpy(last_saved_aws_url, device_info->aws_url, sizeof(last_saved_aws_url));
 	ESP_LOGI(TAG, "ssid= %s, passwd = %s", device_info->wifi.one_key_config.ssid, device_info->wifi.one_key_config.passwd);
 	ESP_LOGI(TAG, "otaFlag= %d, version = %s", device_info->ota.flag, device_info->ota.running_version);
 }

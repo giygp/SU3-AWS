@@ -29,6 +29,7 @@
 #include "use_mfp.h"
 #include "su3_client.h"
 #include "ble_server.h"
+#include "esp_timer.h"
 
 // ==================== 调试配置开关 ====================
 // 量产时将下面的宏改为 0，调试时改为 1
@@ -130,15 +131,105 @@ static uint8_t g_MFP_Parsed_Frame[256];
 static uint16_t g_MFP_Parsed_Len = 0;
 static SemaphoreHandle_t g_MFP_Parsed_Mutex = NULL;
 
+/* ==================== BLE 分包重组 ====================
+ * iOS MTU 小，一条完整配网 JSON 会被拆成多次 write 到达。
+ * 静态缓冲区累积分片，括号配平判断帧完整后才交给 cJSON。 */
+static char rx_buf[1024];
+static int rx_len = 0;
+static int64_t last_frag_us = 0;
+
+/** 对整个 rx_buf 做一遍括号配平扫描：
+ * 花括号 depth 归零、不在字符串内、未出现 depth<0 即认为一帧完整。 */
+static bool ble_json_frame_complete(const char *buf)
+{
+    int depth = 0;
+    bool in_str = false;
+    bool esc = false;
+    bool valid = true;
+    const char *p;
+
+    if (buf == NULL) {
+        return false;
+    }
+    for (p = buf; *p != '\0'; p++) {
+        char c = *p;
+        if (in_str) {
+            if (esc) {
+                esc = false;          /* 转义字符本身跳过 */
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '\\') {
+            esc = true;
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+            continue;
+        }
+        if (c == '{') {
+            depth++;
+        } else if (c == '}') {
+            depth--;
+            if (depth < 0) {
+                valid = false;
+            }
+        }
+    }
+    return (!in_str) && valid && (depth == 0);
+}
+
 //蓝牙数据解析
 int ble_data_parser_cb(uint8_t *data)
 {
+    /* ---------- 1. 分片重组 ---------- */
+    const char *frag;
+    size_t in_len;
+    int64_t now_us = esp_timer_get_time();
+
+    if (data == NULL) {
+        return 0;
+    }
+    frag = (const char *)data;
+    in_len = strlen(frag);
+
+    /* 超时丢弃：距上一分片超过 3 秒，旧半截帧作废重新开始 */
+    if (rx_len > 0 && (now_us - last_frag_us) > 3000000LL) {
+        ESP_LOGW(TAG, "ble rx frag timeout (%d us), drop %d old bytes",
+                 (int)(now_us - last_frag_us), rx_len);
+        rx_len = 0;
+    }
+    last_frag_us = now_us;
+
+    /* 溢出保护：本分片放不下则清空重来（保留当前分片重新组帧） */
+    if (rx_len + (int)in_len >= (int)sizeof(rx_buf)) {
+        ESP_LOGE(TAG, "ble rx buf overflow (%d+%u >= %u), reset",
+                 rx_len, (unsigned)in_len, (unsigned)sizeof(rx_buf));
+        rx_len = 0;
+    }
+
+    memcpy(rx_buf + rx_len, frag, in_len);
+    rx_len += (int)in_len;
+    rx_buf[rx_len] = '\0';
+
+    if (!ble_json_frame_complete(rx_buf) || rx_len <= 0) {
+        ESP_LOGI(TAG, "ble rx frag %uB, total %dB, wait more",
+                 (unsigned)in_len, rx_len);
+        return 0;   /* 帧未完整，等待后续分片 */
+    }
+    /* 帧完整：立即消费，即使后续 cJSON_Parse 失败也不让垃圾污染下一帧 */
+    ESP_LOGI(TAG, "ble rx frame complete %dB", rx_len);
+    rx_len = 0;
+
     {
         cJSON *firstItem = NULL;
         cJSON *idItem = NULL;
         cJSON *typeItem = NULL;
         cJSON *cmdItem = NULL;
-        cJSON *thirdItem = NULL;
         const char *ble_id;
         int ble_type;
 
@@ -146,7 +237,7 @@ int ble_data_parser_cb(uint8_t *data)
             return 0;
         }
 
-        firstItem = cJSON_Parse((char *)data);
+        firstItem = cJSON_Parse(rx_buf);
         if (!firstItem) {
             return 0;
         }
@@ -200,64 +291,107 @@ int ble_data_parser_cb(uint8_t *data)
 
         if (ble_type == 3)  // 配网
         {
+            cJSON *ssidItem = NULL;
+            cJSON *passwdItem = NULL;
+            cJSON *awsUrlItem = NULL;
+            cJSON *awsIotItem = NULL;
+            int aws_iot_updated = 0;
+            int has_ssid = 0;
+
             cmdItem = cJSON_GetObjectItem(firstItem, "cmd");
             if (!cmdItem) {
                 cJSON_Delete(firstItem);
                 return 0;
             }
 
-            thirdItem = cJSON_GetObjectItem(cmdItem, "ssid");
-            if (!thirdItem || !thirdItem->valuestring) {
+            ssidItem = cJSON_GetObjectItem(cmdItem, "ssid");
+            passwdItem = cJSON_GetObjectItem(cmdItem, "passwd");
+            awsUrlItem = cJSON_GetObjectItem(cmdItem, "aws_url");
+            awsIotItem = cJSON_GetObjectItem(cmdItem, "aws_iot");
+
+            has_ssid = (ssidItem && ssidItem->valuestring && ssidItem->valuestring[0] != '\0');
+
+            /* 2. ssid 必须与 passwd 成对，否则整条拒绝（先于任何状态修改） */
+            if (has_ssid &&
+                !(passwdItem && passwdItem->valuestring && passwdItem->valuestring[0] != '\0')) {
+                ESP_LOGE(TAG, "config rejected: ssid without passwd");
                 cJSON_Delete(firstItem);
                 return 0;
             }
-            memset(device_info->wifi.one_key_config.ssid, 0, 32);
-            memcpy(device_info->wifi.one_key_config.ssid, thirdItem->valuestring, strlen(thirdItem->valuestring));
 
-            thirdItem = cJSON_GetObjectItem(cmdItem, "passwd");
-            if (!thirdItem || !thirdItem->valuestring) {
-                cJSON_Delete(firstItem);
-                return 0;
+            /* 1. aws_iot：业务标志位，可独立下发，单独写 NVS，不动网络 */
+            if (awsIotItem && awsIotItem->valuestring && awsIotItem->valuestring[0] != '\0') {
+                memset(device_info->aws_iot, 0, sizeof(device_info->aws_iot));
+                strncpy(device_info->aws_iot, awsIotItem->valuestring,
+                        sizeof(device_info->aws_iot) - 1U);
+                save_aws_iot_to_nvs();
+                aws_iot_updated = 1;
+                ESP_LOGI(TAG, "app set aws_iot=%s", device_info->aws_iot);
             }
-            memset(device_info->wifi.one_key_config.passwd, 0, 64);
-            memcpy(device_info->wifi.one_key_config.passwd, thirdItem->valuestring, strlen(thirdItem->valuestring));
 
-            /* Optional AWS IoT endpoint address; persisted together with wifi creds */
-            thirdItem = cJSON_GetObjectItem(cmdItem, "aws_url");
-            if (thirdItem && thirdItem->valuestring && thirdItem->valuestring[0] != '\0') {
-                size_t addr_len = strlen(thirdItem->valuestring);
-                if (addr_len < sizeof(device_info->wifi.one_key_config.iot_addr)) {
-                    memset(device_info->wifi.one_key_config.iot_addr, 0,
-                           sizeof(device_info->wifi.one_key_config.iot_addr));
-                    memcpy(device_info->wifi.one_key_config.iot_addr,
-                           thirdItem->valuestring, addr_len);
-                    ESP_LOGI(TAG, "app set aws_url=%s", device_info->wifi.one_key_config.iot_addr);
-                } else {
-                    ESP_LOGW(TAG, "app aws_url too long (%u), ignored", (unsigned)addr_len);
+            if (has_ssid)
+            {
+                memset(device_info->wifi.one_key_config.ssid, 0, 32);
+                strncpy(device_info->wifi.one_key_config.ssid, ssidItem->valuestring, 31);
+                memset(device_info->wifi.one_key_config.passwd, 0, 64);
+                strncpy(device_info->wifi.one_key_config.passwd, passwdItem->valuestring, 63);
+
+                /* 同时带 aws_url 则一并更新内存（连接成功后随配网统一落盘） */
+                if (awsUrlItem && awsUrlItem->valuestring && awsUrlItem->valuestring[0] != '\0') {
+                    memset(device_info->aws_url, 0, sizeof(device_info->aws_url));
+                    strncpy(device_info->aws_url, awsUrlItem->valuestring,
+                            sizeof(device_info->aws_url) - 1U);
+                    ESP_LOGI(TAG, "app set aws_url=%s", device_info->aws_url);
                 }
+
+                /* 完整配网流程：停 MQTT → 断 WiFi → 换凭据重启重连 */
+                if (get_mqtt_status())
+                {
+                    esp_mqtt_client_stop(client);
+                    set_mqtt_status(0);
+                }
+                if (get_wifi_status())
+                {
+                    ESP_ERROR_CHECK(esp_wifi_disconnect());
+                }
+
+                set_wifi_status(WIFI_STATUS_WAITING);
+                memset(wifi_config.sta.ssid, 0, 32);
+                memset(wifi_config.sta.password, 0, 64);
+                strncpy((char *)wifi_config.sta.ssid, device_info->wifi.one_key_config.ssid, sizeof(wifi_config.sta.ssid) - 1);
+                strncpy((char *)wifi_config.sta.password, device_info->wifi.one_key_config.passwd, sizeof(wifi_config.sta.password) - 1);
+                ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+
+                set_one_key_config_wifi_status(1);
+                ESP_ERROR_CHECK(esp_wifi_stop());
+
+                s_retry_num = 0;
+                ESP_ERROR_CHECK(esp_wifi_start());
             }
-            if(get_mqtt_status())
+            else if (awsUrlItem && awsUrlItem->valuestring && awsUrlItem->valuestring[0] != '\0')
             {
-                esp_mqtt_client_stop(client);
-                set_mqtt_status(0);
+                /* 3. 只发 aws_url（无 ssid）：更新内存后单独落盘并重建 MQTT，
+                 * 不做任何 WiFi 断开/重启动作 */
+                memset(device_info->aws_url, 0, sizeof(device_info->aws_url));
+                strncpy(device_info->aws_url, awsUrlItem->valuestring,
+                        sizeof(device_info->aws_url) - 1U);
+                ESP_LOGI(TAG, "app set aws_url only=%s", device_info->aws_url);
+                use_wifi_update_aws_url_only();
+                cJSON_Delete(firstItem);
+                return 1;
             }
-            if (get_wifi_status())
+            else if (!aws_iot_updated)
             {
-                ESP_ERROR_CHECK(esp_wifi_disconnect());
+                /* 5. ssid/aws_url/aws_iot 全都没有：无效配网请求 */
+                ESP_LOGE(TAG, "config cmd has no ssid/aws_url/aws_iot, ignored");
+                cJSON_Delete(firstItem);
+                return 0;
             }
-
-            set_wifi_status(WIFI_STATUS_WAITING);
-            memset(wifi_config.sta.ssid, 0, 32);
-            memset(wifi_config.sta.password, 0, 64);
-            strncpy((char *)wifi_config.sta.ssid, device_info->wifi.one_key_config.ssid, sizeof(wifi_config.sta.ssid) - 1);
-            strncpy((char *)wifi_config.sta.password, device_info->wifi.one_key_config.passwd, sizeof(wifi_config.sta.password) - 1);
-            ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-
-            set_one_key_config_wifi_status(1);
-            ESP_ERROR_CHECK(esp_wifi_stop());
-
-            s_retry_num = 0;
-            ESP_ERROR_CHECK(esp_wifi_start());
+            /* 4. 只发 aws_iot：已单独写 NVS，不触发任何 WiFi/MQTT 动作 */
+            if (!has_ssid && aws_iot_updated) {
+                cJSON_Delete(firstItem);
+                return 1;
+            }
         }
         else if (ble_type == 4)
         {
@@ -539,6 +673,7 @@ static void report_to_aliyun(int side, uint8_t type, uint8_t *value, uint16_t le
         cJSON_AddStringToObject(root, "id", side_id);
         cJSON_AddNumberToObject(root, "ts", device_info->utc.time_stamp);
         cJSON_AddNumberToObject(root, "type", type);
+        cJSON_AddStringToObject(root, "aws_iot", device_info->aws_iot);
         cJSON_AddStringToObject(root, "report", report_name);
 
         cJSON_AddNumberToObject(data, "len", len);
@@ -790,8 +925,10 @@ static void su3_cli_reply(const char *id, const char *cmd, const char *back, uin
 
     if (reply_via & SU3_CLI_REPLY_MQTT) {
         n = snprintf(json, sizeof(json),
-                     "{\"id\":\"%s\",\"ts\":%d,\"type\":\"sensorCli\",\"cmd\":\"%s\",\"back\":\"%s\"}",
-                     id, device_info->utc.time_stamp, cmd ? cmd : "", back_esc);
+                     "{\"id\":\"%s\",\"ts\":%d,\"type\":\"sensorCli\",\"aws_iot\":\"%s\","
+                     "\"cmd\":\"%s\",\"back\":\"%s\"}",
+                     id, device_info->utc.time_stamp, device_info->aws_iot,
+                     cmd ? cmd : "", back_esc);
         if (n > 0 && (size_t)n < sizeof(json) && client != NULL) {
             esp_mqtt_client_publish(client, user_cli_data_publish_topic, json, strlen(json), 0, 0);
             if (cmd != NULL && strcmp(cmd, "list") == 0) {
@@ -1358,8 +1495,8 @@ static void su3_report_sync_side(int side)
         idx = atoi(names[i]);
         snprintf(cmd, sizeof(cmd), "report %d", idx);
         snprintf(json, sizeof(json),
-                 "{\"id\":\"%s\",\"ts\":%d,\"type\":4,\"report\":\"%s\"}",
-                 side_id, device_info->utc.time_stamp, names[i]);
+                 "{\"id\":\"%s\",\"ts\":%d,\"type\":4,\"aws_iot\":\"%s\",\"report\":\"%s\"}",
+                 side_id, device_info->utc.time_stamp, device_info->aws_iot, names[i]);
         if (get_mqtt_status() && device_info->data_up_switch) {
             // ESP_LOGI(TAG, "mqtt put %s\n%s\n", user_sleep_data_publish_topic, json);
             esp_mqtt_client_publish(client, user_sleep_data_publish_topic, json, strlen(json), 0, 0);
@@ -1588,7 +1725,7 @@ void handle_snore_trigger(bool is_demo)
             memset(send_json_value, 0, sizeof(send_json_value));
             
             // 构建 JSON 字符串
-            sprintf(send_json_value, "{\"id\":\"%s\",\"ts\":%d,\"type\":16,\"report\":\"snore_param\",\"data\":{"
+            sprintf(send_json_value, "{\"id\":\"%s\",\"ts\":%d,\"type\":16,\"aws_iot\":\"%s\",\"report\":\"snore_param\",\"data\":{"
                                       "\"triggered_flag\":%d,"
                                       "\"triggered_flag_demo\":%d,"
                                       "\"upHoldTime\":%d,"
@@ -1600,6 +1737,7 @@ void handle_snore_trigger(bool is_demo)
                                       "\"isIntervening\":%d}}",             
                                         device_info->id,
                                         device_info->utc.time_stamp,
+                                        device_info->aws_iot,
                                         device_info->snore->snore_state.triggered_flag,                  
                                         device_info->snore->snore_state.triggered_flag_demo,
                                         params->up_hold_time_s,
@@ -1650,7 +1788,7 @@ void handle_snore_trigger(bool is_demo)
                 memset(send_json_value, 0, sizeof(send_json_value));
                 
                 // 构建 JSON 字符串
-                sprintf(send_json_value, "{\"id\":\"%s\",\"ts\":%d,\"type\":16,\"report\":\"snore_param\",\"data\":{"
+                sprintf(send_json_value, "{\"id\":\"%s\",\"ts\":%d,\"type\":16,\"aws_iot\":\"%s\",\"report\":\"snore_param\",\"data\":{"
                                         "\"triggered_flag\":%d,"
                                         "\"triggered_flag_demo\":%d,"
                                         "\"upHoldTime\":%d,"
@@ -1662,6 +1800,7 @@ void handle_snore_trigger(bool is_demo)
                                         "\"isIntervening\":%d}}",             
                                         device_info->id,
                                         device_info->utc.time_stamp,
+                                        device_info->aws_iot,
                                         device_info->snore->snore_state.triggered_flag,                  
                                         device_info->snore->snore_state.triggered_flag_demo,
                                         params->up_hold_time_s,
@@ -1737,10 +1876,11 @@ void ble_up_controlbox_data(uint8_t up_type) {
 
     int len = snprintf(json_buf, sizeof(json_buf),
         "{"
-            "\"id\":\"%s\",\"ts\":%d,\"type\":12,"
+            "\"id\":\"%s\",\"ts\":%d,\"type\":12,\"aws_iot\":\"%s\","
             "\"data_hex\":\"%s\""
         "}",
-        device_info->id, device_info->utc.time_stamp, hex_str);
+        device_info->id, device_info->utc.time_stamp,
+        device_info->aws_iot, hex_str);
     
     if (len < 0 || (size_t)len >= sizeof(json_buf)) {
         printf("JSON 构建失败或缓冲区不足\n");
@@ -1863,8 +2003,6 @@ typedef struct {
     uint8_t buf[MFP_RX_BUF_SIZE];
     uint16_t count;
 } mfp_rx_buffer_t;
-
-static mfp_rx_buffer_t rx_buf = {0};
 
 static void MFP_DataReceive_task(void *arg)
 {
@@ -1997,7 +2135,7 @@ int mqtt_ble_data_parser_cb(uint8_t *data)
                     memset(send_json_value, 0, 512);
                     check_stack_space();
                     // 构建 JSON 字符串
-                    sprintf(send_json_value, "{\"id\":\"%s\",\"ts\":%d,\"type\":16,\"report\":\"snore_param\",\"data\":{"
+                    sprintf(send_json_value, "{\"id\":\"%s\",\"ts\":%d,\"type\":16,\"aws_iot\":\"%s\",\"report\":\"snore_param\",\"data\":{"
                                             "\"triggered_flag\":%d,"
                                             "\"triggered_flag_demo\":%d,"
                                             "\"upHoldTime\":%d,"
@@ -2009,6 +2147,7 @@ int mqtt_ble_data_parser_cb(uint8_t *data)
                                             "\"isIntervening\":%d}}",             
                                             device_info->id,
                                             device_info->utc.time_stamp,
+                                            device_info->aws_iot,
                                             device_info->snore->snore_state.triggered_flag,                  
                                             device_info->snore->snore_state.triggered_flag_demo,
                                             device_info->snore->snore_parameters.up_hold_time_s,
@@ -2380,7 +2519,7 @@ static void su3_publish_5s(int side)  /* 5s 数据上报云端*/
     su3_make_side_id(id, sizeof(id), side);
     /* 老字段兼容：sensor_ts/heart/breath 标量 + status[5]；1s 拼数组进 *_5s */
     n = snprintf(json, sizeof(json),
-                 "{\"id\":\"%s\",\"ts\":%lu,\"type\":1,"
+                 "{\"id\":\"%s\",\"ts\":%lu,\"type\":1,\"aws_iot\":\"%s\","
                  "\"data\":{\"sensor_ts\":%d,\"heart\":%d,\"breath\":%d,"
                  "\"status\":[%d,%d,%d,%d,%d],"
                  "\"sensor_ts_5s\":[%d,%d,%d,%d,%d],"
@@ -2389,7 +2528,7 @@ static void su3_publish_5s(int side)  /* 5s 数据上报云端*/
                  "\"sdata_5s\":[%d,%d,%d,%d,%d],"
                  "\"pdata_5s\":[%d,%d,%d,%d,%d],"
                  "\"sign_5s\":[%d,%d,%d,%d,%d]}}",
-                 id, (unsigned long)ts,
+                  id, (unsigned long)ts, device_info->aws_iot,
                  a->sensor_ts[4], a->heart[4], a->breath[4],
                  a->status[0], a->status[1], a->status[2], a->status[3], a->status[4],
                  a->sensor_ts[0], a->sensor_ts[1], a->sensor_ts[2], a->sensor_ts[3], a->sensor_ts[4],
@@ -2446,10 +2585,10 @@ static void su3_publish_60s(int side, const qs_pb_msg_sensor_1min_info *msg)  /*
     ts = su3_board_ts_now();
     su3_make_side_id(id, sizeof(id), side);
     n = snprintf(json, sizeof(json),
-                 "{\"id\":\"%s\",\"ts\":%lu,\"type\":2,"
+                 "{\"id\":\"%s\",\"ts\":%lu,\"type\":2,\"aws_iot\":\"%s\","
                  "\"data\":{\"sensor_ts\":%d,\"bed\":%d,\"heart\":%d,\"breath\":%d,"
                  "\"Mmin\":%d,\"Mmean\":%d,\"NSD\":%d,\"NPD\":%d,\"SBP\":%d,\"DBP\":%d}}",
-                 id, (unsigned long)ts,
+                 id, (unsigned long)ts, device_info->aws_iot,
                  (int)msg->timestamp, msg->on_off_bed, msg->heartbeat, msg->breath_rate,
                  msg->Mmin, msg->Mmean, msg->NSD, msg->Npd, msg->SBP, msg->DBP);
     if (n > 0 && (size_t)n < sizeof(json)) {
@@ -2552,8 +2691,8 @@ static void su3_on_topic(su3_addr_t src, uint8_t topic, const uint8_t *pb_data, 
         g_su3_sensor[idx].info_sa = msg;
         su3_make_side_id(id, sizeof(id), idx);
         snprintf(json, sizeof(json),
-                 "{\"id\":\"%s\",\"ts\":%d,\"type\":15,\"data\":{\"status_flag\":%d}}",
-                 id, device_info->utc.time_stamp, msg.status_flag);
+                 "{\"id\":\"%s\",\"ts\":%d,\"type\":15,\"aws_iot\":\"%s\",\"data\":{\"status_flag\":%d}}",
+                 id, device_info->utc.time_stamp, device_info->aws_iot, msg.status_flag);
         su3_publish_json(user_sa_data_publish_topic, json);
         return;
     }
@@ -2571,12 +2710,13 @@ static void su3_on_topic(su3_addr_t src, uint8_t topic, const uint8_t *pb_data, 
         }
         su3_make_side_id(id, sizeof(id), idx);
         n = snprintf(send_json_value, sizeof(send_json_value),
-                     "{\"id\":\"%s\",\"ts\":%d,\"type\":5,\"report\":\"%s\","
+                     "{\"id\":\"%s\",\"ts\":%d,\"type\":5,\"aws_iot\":\"%s\",\"report\":\"%s\","
                      "\"data\":{\"calResult\":%d,\"startTime\":%d,\"totalSleepTime\":%d,"
                      "\"sleepEfficiency\":%d,\"sleepQuality\":%d,\"turnoverTimes\":%d,"
                      "\"sleepLatency\":%d,\"offBedTimes\":%d,\"cRSD\":%d,\"slop1\":%d,"
                      "\"slop2\":%d,\"osaTimes\":%d,\"avgSA\":%d,\"maxSA\":%d}}",
-                     id, device_info->utc.time_stamp, s_json_report_name[idx],
+                     id, device_info->utc.time_stamp, device_info->aws_iot,
+                     s_json_report_name[idx],
                      msg.cal_result, msg.start_time, msg.total_sleep_time,
                      msg.sleep_efficiency, msg.sleep_quality, msg.turnover_times,
                      msg.sleep_latency, msg.off_bed_times, msg.cRSD, msg.slop1,

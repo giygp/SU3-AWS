@@ -35,7 +35,9 @@
 #define MY_WIFI_PASSWD                              "Smartbed2025@"//"ksn88888"//"ds654321"  // 87632154
 /* AWS IoT Core default endpoint; persisted in NVS(config_cfg) key "aws_url",
  * same lifecycle as wifiSsid/wifiPasswd; may be updated by App provisioning. */
-#define AWS_IOT_ENDPOINT_DEFAULT                     "airykrld1d7awu3.ats.iot.cn-north-1.amazonaws.com.cn"
+#define MY_AWS_URL                                    "airykrld1d7awu3.ats.iot.cn-north-1.amazonaws.com.cn"
+/* 兼容旧引用的别名 */
+#define AWS_IOT_ENDPOINT_DEFAULT                     MY_AWS_URL
 /* 默认设备ID（基座 00）；左右业务 id 改第 8～9 位为 03/06 → KSSLBED03000001 / KSSLBED06000001 */
 #define DEVEICE_ID                                  "KSSLBED00000001"
 /* 以下两项为旧涂鸦/阿里云三元组遗留宏，AWS x.509 鉴权不再使用，仅 ALIYUN_BURN=0 旧分支引用 */
@@ -172,7 +174,6 @@ typedef struct
     QueueHandle_t xQueue;
     char ssid[32];              //wifi名                                              
     char passwd[64];            //wifi密码
-    char iot_addr[128];         // AWS IoT endpoint, persisted together with ssid/passwd
 }one_key_config_wifi_info_t;
 
 typedef struct
@@ -593,6 +594,10 @@ typedef struct
     uint8_t data_up_switch;
     char report[128];
     char id[20];
+    /** AWS IoT endpoint（NVS config_cfg/aws_url，上限 96 字节含 NUL） */
+    char aws_url[96];
+    /** 业务标志位（NVS config_cfg/aws_iot，如 "PS"；空串=未设置） */
+    char aws_iot[16];
     /** 传感器固件版本缓存（NVS key=sensor_ver；左右同源硬件，只存一份） */
     char sensor_ver[48];
 } device_info_t;
@@ -642,6 +647,9 @@ uint8_t get_mqtt_status(void);
 void set_mqtt_status(uint8_t value);
 uint8_t get_one_key_config_wifi_status(void);
 void set_one_key_config_wifi_status(uint8_t value);
+
+/** 单独把 device_info->aws_iot 写入 NVS(config_cfg/aws_iot)，失败仅打日志不阻塞 */
+void save_aws_iot_to_nvs(void);
 
 /** 打印堆内存：内部 RAM / DMA / PSRAM，where 为场景标签 */
 void log_heap_info(const char *where);

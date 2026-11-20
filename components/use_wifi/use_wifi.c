@@ -70,6 +70,7 @@ static char s_mqtt_uri[160];
 char mc_cli_data_subscribe_topic[64] = {0};
 char mc_cli_data_publish_topic[64] = {0};
 static const char *TAG = "wifi station";
+
 /* AWS x.509 material loaded from the "nvs_certs" partition */
 static char s_aws_server_cert[AWS_CERT_BUF_SIZE];
 static char s_aws_device_cert[AWS_CERT_BUF_SIZE];
@@ -119,6 +120,7 @@ static bool aws_certs_load(void)
 
 extern char last_saved_ssid[32];
 extern char last_saved_passwd[64];
+extern char last_saved_aws_url[96];
 
 int s_retry_num = 0;
 static int s_mqtt_retry_num = 0;
@@ -318,9 +320,13 @@ static void event_handler(void *arg, esp_event_base_t event_base,
                 ESP_LOGW(TAG, "esp_mqtt_client_start on GOT_IP: %s", esp_err_to_name(merr));
             }
         }
-        if (get_one_key_config_wifi_status() ||
-            strcmp((char *)last_saved_ssid, (char *)device_info->wifi.one_key_config.ssid) != 0 ||
-            strcmp((char *)last_saved_passwd, (char *)device_info->wifi.one_key_config.passwd) != 0)
+        bool ssid_changed = strcmp((char *)last_saved_ssid,
+                                   (char *)device_info->wifi.one_key_config.ssid) != 0;
+        bool passwd_changed = strcmp((char *)last_saved_passwd,
+                                     (char *)device_info->wifi.one_key_config.passwd) != 0;
+        bool aws_url_changed = strcmp((char *)last_saved_aws_url,
+                                      (char *)device_info->aws_url) != 0;
+        if (get_one_key_config_wifi_status() || ssid_changed || passwd_changed)
         {
             wifi_link_event_id = wifi_ok;
             BaseType_t xStatus = xQueueSend(device_info->wifi.one_key_config.xQueue, &wifi_link_event_id, 0);
@@ -329,16 +335,24 @@ static void event_handler(void *arg, esp_event_base_t event_base,
                 printf("Could not send to the queue.\r\n");
             }
 
-            nvs_handle nvs_config_handler;
-            ESP_ERROR_CHECK(nvs_open("config_cfg", NVS_READWRITE, &nvs_config_handler));
-            ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "wifiSsid", device_info->wifi.one_key_config.ssid));
-		    ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "wifiPasswd", device_info->wifi.one_key_config.passwd));
-            ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "aws_url", device_info->wifi.one_key_config.iot_addr));
-            ESP_ERROR_CHECK(nvs_commit(nvs_config_handler));
-	        nvs_close(nvs_config_handler);
-            strncpy(last_saved_ssid, (char *)device_info->wifi.one_key_config.ssid, sizeof(last_saved_ssid));
-            strncpy(last_saved_passwd, (char *)device_info->wifi.one_key_config.passwd, sizeof(last_saved_passwd));
-            printf("last_saved_ssid = %s\r\n",last_saved_ssid);
+            /* 仅当 ssid/passwd/aws_url 任一与上次保存值不同才写 NVS，
+             * 避免配网后每次重连都擦写 flash */
+            if (ssid_changed || passwd_changed || aws_url_changed)
+            {
+                nvs_handle nvs_config_handler;
+                ESP_ERROR_CHECK(nvs_open("config_cfg", NVS_READWRITE, &nvs_config_handler));
+                ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "wifiSsid", device_info->wifi.one_key_config.ssid));
+                ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "wifiPasswd", device_info->wifi.one_key_config.passwd));
+                ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "aws_url", device_info->aws_url));
+                ESP_ERROR_CHECK(nvs_commit(nvs_config_handler));
+                nvs_close(nvs_config_handler);
+                strncpy(last_saved_ssid, (char *)device_info->wifi.one_key_config.ssid, sizeof(last_saved_ssid));
+                strncpy(last_saved_passwd, (char *)device_info->wifi.one_key_config.passwd, sizeof(last_saved_passwd));
+                strncpy(last_saved_aws_url, device_info->aws_url, sizeof(last_saved_aws_url));
+                printf("last_saved_ssid = %s\r\n",last_saved_ssid);
+            } else {
+                ESP_LOGI(TAG, "wifi creds unchanged, skip NVS write");
+            }
         }
     }
 }
@@ -356,6 +370,9 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     cJSON *secondItem;
     char temp[2048] = {0};
     uint8_t cmd_bin[64] = {0}; // 存放MQTT_key数据
+    /* 事件回调在 mqtt_task 上下文执行：HWM 即 MQTT 任务历史最小剩余栈，
+     * 用于验证 task_stack=12K 是运否够用（长期行若低于 ~2K 需回调）。 */
+    UBaseType_t task_hwm = uxTaskGetStackHighWaterMark(NULL);
     // 通过事件ID来分别处理对应的事件
     switch (event->event_id)
     {
@@ -363,6 +380,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     case MQTT_EVENT_CONNECTED:
         printf("MQTT_client cnnnect ok. \n");
         log_heap_info("mqtt_connected");
+        ESP_LOGI(TAG, "mqtt_task stack HWM=%u bytes free (task_stack=12K)",
+                 (unsigned)task_hwm);
         s_mqtt_retry_num = 0;
         if(get_one_key_config_wifi_status())
         {
@@ -402,8 +421,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         s_mqtt_sub_cli_msg_id = esp_mqtt_client_subscribe(client, user_cli_data_subscribe_topic, 0);
         esp_mqtt_client_subscribe(client, ota_upgrade_subscribe_topic, 0);
         /* 每次 MQTT 连上都上报 OTA 版本，便于涂鸦云端匹配升级任务 */
-        sprintf(temp,"{\"id\": \"1\",\"params\": {\"version\": \"%s\",\"module\":\"default\"}}",
-                device_info->ota.running_version);
+        sprintf(temp,"{\"id\": \"1\",\"aws_iot\":\"%s\",\"params\": {\"version\": \"%s\",\"module\":\"default\"}}",
+                device_info->aws_iot, device_info->ota.running_version);
         printf("%s\n",temp);
         esp_mqtt_client_publish(client, ota_infor_publish_topic, (char *)temp, strlen((char *)temp), 1, 0);
         /* 传感器模块单独 inform（云端需有 module=sensor） */
@@ -484,6 +503,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
 }
     */
         printf("mqtt received topic: %.*s \n", event->topic_len, event->topic);
+        /* DATA 路径含 temp[2048] 组包 + cJSON，是 mqtt_task 最深的栈路径 */
+        ESP_LOGI(TAG, "mqtt_task stack HWM=%u bytes free on DATA", (unsigned)task_hwm);
         if (event->topic_len <= 0 || event->data_len <= 0) {
             break;
         }
@@ -541,9 +562,9 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                     if (!su3_stack_ready())
                     {
                         sprintf(temp,
-                                "{\"id\":\"%s\",\"ts\":%d,\"type\":\"sensorCli\","
+                                "{\"id\":\"%s\",\"ts\":%d,\"type\":\"sensorCli\",\"aws_iot\":\"%s\","
                                 "\"cmd\":\"%s\",\"back\":\"su3 not ready\"}",
-                                mqtt_id, device_info->utc.time_stamp,
+                                mqtt_id, device_info->utc.time_stamp, device_info->aws_iot,
                                 (cmdItem && cmdItem->valuestring) ? cmdItem->valuestring : "");
                         esp_mqtt_client_publish(client, user_cli_data_publish_topic,
                                                 (char *)temp, strlen((char *)temp), 0, 0);
@@ -555,8 +576,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                         if (strstr(cmdItem->valuestring, "report "))
                         {
                             sprintf(temp,
-                                    "{\"id\":\"%s\",\"ts\":%d,\"type\":4,\"report\":\"%s\",\"data\":\"%s\"}",
-                                    mqtt_id, device_info->utc.time_stamp,
+                                    "{\"id\":\"%s\",\"ts\":%d,\"type\":4,\"aws_iot\":\"%s\",\"report\":\"%s\",\"data\":\"%s\"}",
+                                    mqtt_id, device_info->utc.time_stamp, device_info->aws_iot,
                                     &cmdItem->valuestring[7], &cmdItem->valuestring[7]);
                             printf("mqtt put %s\n%s\n", user_sleep_data_publish_topic, temp);
                             esp_mqtt_client_publish(client, user_sleep_data_publish_topic,
@@ -577,9 +598,9 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                     {
                         printf("deviceCli id must be base 00\n");
                         sprintf(temp,
-                                "{\"id\":\"%s\",\"ts\":%d,\"type\":\"deviceCli\","
+                                "{\"id\":\"%s\",\"ts\":%d,\"type\":\"deviceCli\",\"aws_iot\":\"%s\","
                                 "\"cmd\":\"%s\",\"back\":\"id must be base 00\"}",
-                                device_info->id, device_info->utc.time_stamp,
+                                device_info->id, device_info->utc.time_stamp, device_info->aws_iot,
                                 (cmdItem && cmdItem->valuestring) ? cmdItem->valuestring : "");
                         printf("%s\n", temp);
                         esp_mqtt_client_publish(client, user_cli_data_publish_topic,
@@ -595,9 +616,9 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                             ESP_ERROR_CHECK(nvs_commit(nvs_config_handler));
                             nvs_close(nvs_config_handler);
                             sprintf(temp,
-                                    "{\"id\":\"%s\",\"ts\":%d,\"type\":\"deviceCli\","
+                                    "{\"id\":\"%s\",\"ts\":%d,\"type\":\"deviceCli\",\"aws_iot\":\"%s\","
                                     "\"cmd\":\"%s\",\"back\":\"ok\"}",
-                                    device_info->id, device_info->utc.time_stamp,
+                                    device_info->id, device_info->utc.time_stamp, device_info->aws_iot,
                                     cmdItem->valuestring);
                             printf("%s\n",temp);
                             esp_mqtt_client_publish(client, user_cli_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);
@@ -605,9 +626,9 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                     else if (cmdItem && strstr(cmdItem->valuestring, "currentReport"))
                     {
                             sprintf(temp,
-                                    "{\"id\":\"%s\",\"ts\":%d,\"type\":\"deviceCli\","
+                                    "{\"id\":\"%s\",\"ts\":%d,\"type\":\"deviceCli\",\"aws_iot\":\"%s\","
                                     "\"cmd\":\"%s\",\"back\":\"%s\"}",
-                                    device_info->id, device_info->utc.time_stamp,
+                                    device_info->id, device_info->utc.time_stamp, device_info->aws_iot,
                                     cmdItem->valuestring, device_info->report);
                             printf("%s\n",temp);
                             esp_mqtt_client_publish(client, user_cli_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);
@@ -628,12 +649,13 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                             rerr = ota_rollback_to_partition(slot, &rb_result,
                                     rollback_back, sizeof(rollback_back));
                             sprintf(temp,
-                                    "{\"id\":\"%s\",\"ts\":%d,\"type\":\"deviceCli\",\"cmd\":\"%s\","
+                                    "{\"id\":\"%s\",\"ts\":%d,\"type\":\"deviceCli\",\"aws_iot\":\"%s\",\"cmd\":\"%s\","
                                     "\"running\":\"%s\",\"running_ver\":\"%s\","
                                     "\"target\":\"%s\",\"target_ver\":\"%s\","
                                     "\"back\":\"%s\"}",
                                     device_info->id,
                                     device_info->utc.time_stamp,
+                                    device_info->aws_iot,
                                     cmdItem->valuestring,
                                     rb_result.running_part,
                                     rb_result.running_ver,
@@ -654,15 +676,15 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                             if (su3_device_cli_handle(cmdItem->valuestring,
                                                       su3_cli_back, sizeof(su3_cli_back))) {
                                 sprintf(temp,
-                                        "{\"id\":\"%s\",\"ts\":%d,\"type\":\"deviceCli\","
+                                        "{\"id\":\"%s\",\"ts\":%d,\"type\":\"deviceCli\",\"aws_iot\":\"%s\","
                                         "\"cmd\":\"%s\",\"back\":\"%s\"}",
-                                        device_info->id, device_info->utc.time_stamp,
+                                        device_info->id, device_info->utc.time_stamp, device_info->aws_iot,
                                         cmdItem->valuestring, su3_cli_back);
                             } else {
                                 sprintf(temp,
-                                        "{\"id\":\"%s\",\"ts\":%d,\"type\":\"deviceCli\","
+                                        "{\"id\":\"%s\",\"ts\":%d,\"type\":\"deviceCli\",\"aws_iot\":\"%s\","
                                         "\"cmd\":\"%s\",\"back\":\"unknown cmd\"}",
-                                        device_info->id, device_info->utc.time_stamp,
+                                        device_info->id, device_info->utc.time_stamp, device_info->aws_iot,
                                         cmdItem->valuestring);
                             }
                             printf("%s\n", temp);
@@ -674,9 +696,10 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                         // printf("mqtt mqtt received to: mcCli\n");
                         if (!su3_stack_ready())
                         {
-                            sprintf(temp,"{\"id\":\"%s\",\"ts\":%d,\"type\":\"mcCli\",\"cmd\":\"\",\"back\":\"su3 not ready\"}", 
+                            sprintf(temp,"{\"id\":\"%s\",\"ts\":%d,\"type\":\"mcCli\",\"aws_iot\":\"%s\",\"cmd\":\"\",\"back\":\"su3 not ready\"}", 
                                 device_info->id,
-                                device_info->utc.time_stamp);
+                                device_info->utc.time_stamp,
+                                device_info->aws_iot);
                             esp_mqtt_client_publish(client, user_cli_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);      
                         }else
                         {
@@ -731,9 +754,9 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
 
 void aws_mqtt_server(void)
 {
-    const char *endpoint = device_info->wifi.one_key_config.iot_addr;
+    const char *endpoint = device_info->aws_url;
     if (endpoint == NULL || endpoint[0] == '\0') {
-        endpoint = AWS_IOT_ENDPOINT_DEFAULT;
+        endpoint = MY_AWS_URL;
     }
 
     if (!aws_certs_load()) {
@@ -744,15 +767,25 @@ void aws_mqtt_server(void)
     strncpy(mqtt_connect_aws_url, endpoint, sizeof(mqtt_connect_aws_url) - 1);
     mqtt_connect_aws_url[sizeof(mqtt_connect_aws_url) - 1] = '\0';
 
-    ESP_LOGI(TAG, "mqtt broker host=%s", mqtt_connect_aws_url);
-    ESP_LOGI(TAG, "mqtt clientid=%s (same as device id)", device_info->aliyun.device_id);
-
-    if (snprintf(s_mqtt_uri, sizeof(s_mqtt_uri), "mqtts://%s:%d",
-                 mqtt_connect_aws_url, AWS_MQTT_BROKER_PORT)
-        >= (int)sizeof(s_mqtt_uri)) {
+    /* aws_url 兼容三种格式：纯域名(补 mqtts://+8883) / host:port(补 mqtts://) /
+     * 完整 mqtts://、mqtt:// URI（原样使用）。s_mqtt_uri 为 static，
+     * 生命周期覆盖 MQTT 客户端存续期。 */
+    int uri_len;
+    if (strncmp(mqtt_connect_aws_url, "mqtts://", 8) == 0 ||
+        strncmp(mqtt_connect_aws_url, "mqtt://", 7) == 0) {
+        uri_len = snprintf(s_mqtt_uri, sizeof(s_mqtt_uri), "%s", mqtt_connect_aws_url);
+    } else if (strchr(mqtt_connect_aws_url, ':') != NULL) {
+        uri_len = snprintf(s_mqtt_uri, sizeof(s_mqtt_uri), "mqtts://%s", mqtt_connect_aws_url);
+    } else {
+        uri_len = snprintf(s_mqtt_uri, sizeof(s_mqtt_uri), "mqtts://%s:%d",
+                           mqtt_connect_aws_url, AWS_MQTT_BROKER_PORT);
+    }
+    if (uri_len < 0 || (size_t)uri_len >= sizeof(s_mqtt_uri)) {
         ESP_LOGE(TAG, "mqtt uri too long");
         return;
     }
+    ESP_LOGI(TAG, "mqtt broker host=%s", mqtt_connect_aws_url);
+    ESP_LOGI(TAG, "mqtt clientid=%s (same as device id)", device_info->aliyun.device_id);
     ESP_LOGI(TAG, "mqtt uri=%s (AWS IoT mutual TLS)", s_mqtt_uri);
 
     esp_mqtt_client_config_t mqtt_cfg = {
@@ -761,8 +794,13 @@ void aws_mqtt_server(void)
         .cert_pem = s_aws_server_cert,
         .client_cert_pem = s_aws_device_cert,
         .client_key_pem = s_aws_device_key,
-        .buffer_size = 1024,
-        .task_stack = 1024 * 20,
+        // /* 单包睡眠数据压缩后可能超 1KB，保持 4096 */
+        // .buffer_size = 4096,
+        /* MQTT 任务 HWM 实测约 8.6KB：12KB 保证裕量并释放 8KB 内部 DRAM，
+         * 确保配网 MQTT stop/start 堆抖动后 6KB 数据上报任务栈仍能创建 */
+        .task_stack = 1024 * 12,
+        /* 高于串口解析任务 su3_rx（prio=10） */
+        .task_prio = 11,
         .message_retransmit_timeout = 25000,
         .keepalive = 300,
         .network_timeout_ms = 15000,
@@ -792,6 +830,46 @@ void use_wifi_mqtt_init_and_start_after_time_sync(void)
     esp_err_t err = esp_mqtt_client_start(client);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_mqtt_client_start: %s", esp_err_to_name(err));
+    }
+}
+
+/**
+ * 仅更新 aws_url：单独写 NVS(config_cfg/aws_url) 并重建 MQTT 客户端。
+ * 不做任何 WiFi 断开/重启动作。
+ */
+void use_wifi_update_aws_url_only(void)
+{
+    nvs_handle nvs_config_handler;
+    esp_err_t err;
+
+    err = nvs_open("config_cfg", NVS_READWRITE, &nvs_config_handler);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "aws_url only: nvs_open fail %s", esp_err_to_name(err));
+        return;
+    }
+    err = nvs_set_str(nvs_config_handler, "aws_url", device_info->aws_url);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "aws_url only: nvs_set_str fail %s", esp_err_to_name(err));
+    } else {
+        err = nvs_commit(nvs_config_handler);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "aws_url only: nvs_commit fail %s", esp_err_to_name(err));
+        }
+    }
+    nvs_close(nvs_config_handler);
+
+    /* 更新 last_saved 缓存：WiFi 事件回调据此避免重复写 flash */
+    strncpy(last_saved_aws_url, device_info->aws_url, sizeof(last_saved_aws_url));
+    last_saved_aws_url[sizeof(last_saved_aws_url) - 1] = '\0';
+    ESP_LOGI(TAG, "aws_url updated to %s (saved)", device_info->aws_url);
+
+    if (get_wifi_status() == WIFI_STATUS_CONNECTED) {
+        /* WiFi 保持连接：销毁旧客户端，用新地址重建启动 */
+        ESP_LOGI(TAG, "wifi connected, rebuild MQTT with new aws_url");
+        use_wifi_mqtt_init_and_start_after_time_sync();
+    } else {
+        /* 未联网：不打断当前流程，等网络就绪后按新地址建连 */
+        ESP_LOGI(TAG, "wifi not ready, new aws_url takes effect when network up");
     }
 }
 

@@ -22,4 +22,10 @@ void initialize_wifi(void);
  */
 void use_wifi_mqtt_init_and_start_after_time_sync(void);
 
+/**
+ * 仅更新 aws_url（NVS 单独保存 + 联网时用新地址重建 MQTT），不断开 WiFi。
+ * 调用前需已把新地址写入 device_info->aws_url。
+ */
+void use_wifi_update_aws_url_only(void);
+
 #endif 

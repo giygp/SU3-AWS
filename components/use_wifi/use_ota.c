@@ -92,8 +92,8 @@ static void ota_report_progress(const char *module, const char *step, const char
         module = OTA_MODULE_DEFAULT;
     }
     snprintf(buf, sizeof(buf),
-             "{\"id\":\"1\",\"params\":{\"step\":\"%s\",\"desc\":\"%s\",\"module\":\"%s\"}}",
-             step, (desc && desc[0]) ? desc : "", module);
+             "{\"id\":\"1\",\"aws_iot\":\"%s\",\"params\":{\"step\":\"%s\",\"desc\":\"%s\",\"module\":\"%s\"}}",
+             device_info->aws_iot, step, (desc && desc[0]) ? desc : "", module);
     ESP_LOGD(TAG, "ota progress module=%s step=%s", module, step);
     if (client != NULL && get_mqtt_status()) {
         esp_mqtt_client_publish(client, ota_progress_publish_topic, buf,
@@ -113,8 +113,8 @@ static void ota_report_inform(const char *module, const char *version)
         module = OTA_MODULE_DEFAULT;
     }
     snprintf(buf, sizeof(buf),
-             "{\"id\":\"1\",\"params\":{\"version\":\"%s\",\"module\":\"%s\"}}",
-             version, module);
+             "{\"id\":\"1\",\"aws_iot\":\"%s\",\"params\":{\"version\":\"%s\",\"module\":\"%s\"}}",
+             device_info->aws_iot, version, module);
     ESP_LOGI(TAG, "ota inform module=%s ver=%s", module, version);
     if (client != NULL && get_mqtt_status()) {
         esp_mqtt_client_publish(client, ota_infor_publish_topic, buf,
@@ -261,7 +261,8 @@ esp_err_t device_firmware_version_check(void)
 void upgrade_nvs_infor(void)
 {
     char ota_version[128] = {0};
-    sprintf(ota_version,"{\"id\": \"1\",\"params\": {\"version\": \"%s\",\"module\":\"default\"}}",device_info->ota.upgrade_version);
+    sprintf(ota_version,"{\"id\": \"1\",\"aws_iot\":\"%s\",\"params\": {\"version\": \"%s\",\"module\":\"default\"}}",
+            device_info->aws_iot, device_info->ota.upgrade_version);
     printf("%s\n",ota_version);
     esp_mqtt_client_publish(client, ota_infor_publish_topic, (char *)ota_version, strlen((char *)ota_version), 1, 0);
 
