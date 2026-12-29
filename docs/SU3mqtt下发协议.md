@@ -2,7 +2,7 @@
 
 > 本文档在《盛和养老系统下发协议》（原 `SU3mqtt下发协议.docx`）基础上修订，适配 **SU3 双人床双传感器**。  
 > UART 传感器协议参照：`SU3传感器通信协议20260714`。  
-> **文档版本：** SU3-MQTT/BLE v1.10（2026-08-20）
+> **文档版本：** SU3-MQTT/BLE v1.11（2026-12-24）
 
 ---
 
@@ -639,6 +639,7 @@ Topic：`/${productKey}/${deviceName}/user/cli/put`。
 | **16** | **仅上报** | SU3 **1s** 实时数据（不上 MQTT） | 左 `03` / 右 `06` |
 | **17** | **下发 / 应答** | SU3 **sensorCli**（JSON 字段同 MQTT `sensorCli`） | `00`/`03`/`06` |
 | **18** | **下发 / 应答** | 板端 **deviceCli**（当前支持 `su3Enable`，字段同 MQTT `deviceCli`） | 基座 `00` |
+| **19** | **下发 / 应答** | **MQTT 连接诊断**（查询最近一次 MQTT 失败原因） | 基座 `00` |
 
 > MQTT 侧 `type` 多为字符串（`sensorCli` / `deviceCli` / `mcCli`）；BLE App 历史使用**数字 type**。  
 > **`type:17` = 蓝牙通道上的 sensorCli**，`cmd` / `back` / 侧别路由与第 4 节 MQTT 完全一致。  
@@ -668,6 +669,30 @@ Topic：`/${productKey}/${deviceName}/user/cli/put`。
 ```
 
 `state` 可能值：`wifiOk` / `wifiFail` / `mqttOk` / `mqttFail`。
+
+`mqttFail` 会附带具体失败原因（字段为 **新增**，旧 App 忽略即可）：
+
+```json
+{
+  "id": "KSSLBED00000014",
+  "ts": 1735689605,
+  "type": 3,
+  "state": "mqttFail",
+  "err": "TLS handshake failed (mbedtls=0x7780)",
+  "errType": "TLS",
+  "errCode": -30592,
+  "retry": 3
+}
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `err` | string | 简短可读原因（ASCII），可直接显示给用户或写入调试页 |
+| `errType` | string | 分类：`SNTP` / `INIT` / `DNS` / `TCP` / `TIMEOUT` / `TLS` / `CERT` / `AUTH` / `REFUSED` / `WIFI` / `MQTT` / `UNKNOWN` |
+| `errCode` | number | 原始错误码：broker 拒绝时为 CONNACK rc；TLS 为 esp-tls/mbedTLS 码；否则为 socket errno / WiFi reason |
+| `retry` | number | 当前 MQTT 重连计数 |
+
+> `mqttFail` 仅在**配网流程中**（App 下发 type:3 后、首次 mqttOk 前）上报；设备运行期间掉线请用 **type:19** 主动查询。
 
 ---
 
@@ -900,10 +925,65 @@ MQTT 路径不变：1s 仍缓存，满 5 帧走 `/user/5s/put`（`type:1`）。
 
 ---
 
+### 7A.8b MQTT 连接诊断（`type: 19`）
+
+随时可查，**不依赖是否处于配网流程**；用于现场排查“MQTT 连不上/频繁掉线”。
+返回的 `err` / `errType` / `errCode` 与串口日志里的 `MQTT_EVENT_ERROR` 同源。
+
+**下发（App → Write `0xFF04`）：**
+
+```json
+{
+  "id": "KSSLBED00000014",
+  "type": 19,
+  "cmd": "mqttDiag"
+}
+```
+
+**应答 Notify：**
+
+```json
+{
+  "id": "KSSLBED00000014",
+  "ts": 1735689605,
+  "type": 19,
+  "cmd": "mqttDiag",
+  "state": "disconnected",
+  "sntp": 1,
+  "started": 1,
+  "retry": 3,
+  "rssi": -55,
+  "ip": "192.168.1.23",
+  "err": "TLS handshake failed (mbedtls=0x7780)",
+  "errType": "TLS",
+  "errCode": -30592,
+  "cert": 0,
+  "since": 1234
+}
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `state` | string | `connected` / `disconnected` |
+| `sntp` | number | 1=SNTP 已同步；0=未同步（此时 MQTT 不会启动） |
+| `started` | number | 1=MQTT 客户端已创建并启动；0=未创建（常见为证书缺失） |
+| `retry` | number | MQTT 重连计数 |
+| `rssi` | number | WiFi RSSI（dBm），未连接时为 0 |
+| `ip` | string | STA IP；无 IP 时为 `0.0.0.0` |
+| `err` | string | 最近一次失败的可读原因；已连接且无历史错误时为 `connected` |
+| `errType` | string | 分类，见 7A.3 |
+| `errCode` | number | 原始错误码，见 7A.3 |
+| `cert` | number | 证书校验 flags（0 表示无证书问题） |
+| `since` | number | 该错误发生时的设备运行秒数 |
+
+> 建议 App 在“设备详情/网络诊断”页提供按钮，把 `type:19` 应答原样展示（或按 `errType` 做中文提示）。
+
+---
+
 ### 7A.9 App 对接注意
 
 1. 扫到广播名后连接，打开 **`0xFF02`** 的 Notify（写 CCCD）。  
-2. 业务下发（配网 / 床控 / type:17 / type:18 等）Write 到 **`0xFF04`**。  
+2. 业务下发（配网 / 床控 / type:17 / type:18 / type:19 等）Write 到 **`0xFF04`**。  
 3. **先协商 MTU**，再收 `type:16` / 较长的 `type:17` `back`。  
 4. 实时曲线看 BLE `type:16`；云端历史/聚合仍看 MQTT `type:1`（5s）。  
 5. SU3 控制：`type:17` + `cmd`；床控：`type:12`。
@@ -972,6 +1052,7 @@ MQTT 路径不变：1s 仍缓存，满 5 帧走 `/user/5s/put`（`type:1`）。
 
 | 版本 | 日期 | 说明 |
 |------|------|------|
+| SU3-MQTT/BLE v1.11 | 2026-12-24 | **MQTT 失败诊断上 BLE**：`type:3` 的 `mqttFail` 增加 `err/errType/errCode/retry`；新增 **`type:19 mqttDiag`** 主动查询（含 SNTP/启动/连接状态、RSSI/IP、最近错误） |
 | SU3-MQTT/BLE v1.9 | 2026-08-12 | **deviceCli `su3Enable`**：GPIO12 先关后开使能/冷启动 SU3；BLE 新增 **`type:18`** |
 | SU3-MQTT/BLE v1.8 | 2026-08-09 | **ID 前缀对齐固件**：全文示例由 `KSPSBED` 改为 `KSSLBED`；§3 补 `su3_mqtt_id_belong` 校验说明；§4.1/4.2 `sensorCli` 示例与应答规则与代码一致 |
 | SU3-MQTT/BLE v1.7 | 2026-08-08 | **睡眠报告对齐实时数据侧别规则**：明确 type4/5/6~12 一律 `03`/`06`；新增 **§7.4**（type 表、分包字段、验收口径）；修正历史「分包可能打成 00」的歧义 |

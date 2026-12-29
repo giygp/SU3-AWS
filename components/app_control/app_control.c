@@ -33,12 +33,14 @@
 
 // ==================== 调试配置开关 ====================
 // 量产时将下面的宏改为 0，调试时改为 1
-#define ENABLE_DEBUG_DISPLAY    1   // 1=启用调试显示任务  0=关闭（量产）
+#define ENABLE_DEBUG_DISPLAY    0   // 1=启用调试显示任务  0=关闭（量产）
 #define ENABLE_PERFORMANCE_MON  0   // 1=启用性能监控任务  0=关闭（量产）
 #define ENABLE_MFP_DETAIL_LOG   0   // 1=启用MFP详细日志  0=仅错误日志（量产）
 // ======================================================
 
 static const char *TAG = "control";
+static const char *BLE_LOG_TAG = "ble";
+static const char *FLASH_LOG_TAG = "flash";
 extern device_info_t *device_info;
 extern esp_mqtt_client_handle_t client;
 extern char user_5s_data_publish_topic[64];
@@ -104,7 +106,7 @@ void su3_sensor_ver_save(const char *ver)
     (void)nvs_set_str(h, "sensor_ver", device_info->sensor_ver);
     (void)nvs_commit(h);
     nvs_close(h);
-    ESP_LOGI(TAG, "sensor_ver saved: %s", device_info->sensor_ver);
+    ESP_LOGI(FLASH_LOG_TAG, "sensor_ver saved: %s", device_info->sensor_ver);
 }
 #define ECHO_TEST_TXD (19)
 #define ECHO_TEST_RXD (25)
@@ -222,7 +224,8 @@ int ble_data_parser_cb(uint8_t *data)
         return 0;   /* 帧未完整，等待后续分片 */
     }
     /* 帧完整：立即消费，即使后续 cJSON_Parse 失败也不让垃圾污染下一帧 */
-    ESP_LOGI(TAG, "ble rx frame complete %dB", rx_len);
+        ESP_LOGI(BLE_LOG_TAG, "ble rx frame complete %dB: %.*s",
+                 rx_len, rx_len, (const char *)rx_buf);
     rx_len = 0;
 
     {
@@ -291,6 +294,7 @@ int ble_data_parser_cb(uint8_t *data)
 
         if (ble_type == 3)  // 配网
         {
+#if 0 // ===== 旧配网逻辑：aws_iot 收到即存、ssid/passwd/aws_url 在 GOT_IP 时存、三种字段组合分支。
             cJSON *ssidItem = NULL;
             cJSON *passwdItem = NULL;
             cJSON *awsUrlItem = NULL;
@@ -326,7 +330,7 @@ int ble_data_parser_cb(uint8_t *data)
                         sizeof(device_info->aws_iot) - 1U);
                 save_aws_iot_to_nvs();
                 aws_iot_updated = 1;
-                ESP_LOGI(TAG, "app set aws_iot=%s", device_info->aws_iot);
+                ESP_LOGI(BLE_LOG_TAG, "app set aws_iot=%s", device_info->aws_iot);
             }
 
             if (has_ssid)
@@ -341,7 +345,7 @@ int ble_data_parser_cb(uint8_t *data)
                     memset(device_info->aws_url, 0, sizeof(device_info->aws_url));
                     strncpy(device_info->aws_url, awsUrlItem->valuestring,
                             sizeof(device_info->aws_url) - 1U);
-                    ESP_LOGI(TAG, "app set aws_url=%s", device_info->aws_url);
+                    ESP_LOGI(BLE_LOG_TAG, "app set aws_url=%s", device_info->aws_url);
                 }
 
                 /* 完整配网流程：停 MQTT → 断 WiFi → 换凭据重启重连 */
@@ -375,7 +379,7 @@ int ble_data_parser_cb(uint8_t *data)
                 memset(device_info->aws_url, 0, sizeof(device_info->aws_url));
                 strncpy(device_info->aws_url, awsUrlItem->valuestring,
                         sizeof(device_info->aws_url) - 1U);
-                ESP_LOGI(TAG, "app set aws_url only=%s", device_info->aws_url);
+                ESP_LOGI(BLE_LOG_TAG, "app set aws_url only=%s", device_info->aws_url);
                 use_wifi_update_aws_url_only();
                 cJSON_Delete(firstItem);
                 return 1;
@@ -392,6 +396,79 @@ int ble_data_parser_cb(uint8_t *data)
                 cJSON_Delete(firstItem);
                 return 1;
             }
+#endif
+
+            /* ===== 新配网逻辑：App 固定同时下发 ssid / passwd / aws_url / aws_iot =====
+             * 1. 先校验，不通过则不修改任何状态
+             * 2. 四个字段写入内存（此处不碰 Flash）
+             * 3. 停 MQTT → 断 WiFi → 换凭据 → 重启 WiFi
+             * 4. 四个字段统一在 MQTT_EVENT_CONNECTED（配网中标志为 1）时写入 Flash
+             *    → 回给 App 的 mqttOk 即表示配置已持久化；WiFi/MQTT 任一失败则不落盘，
+             *      设备重启后自动回滚到上一次可用配置。
+             *    落盘函数：common.c config_save_provision()
+             */
+            cmdItem = cJSON_GetObjectItem(firstItem, "cmd");
+            if (!cmdItem) {
+                cJSON_Delete(firstItem);
+                return 0;
+            }
+
+            cJSON *ssidItem    = cJSON_GetObjectItem(cmdItem, "ssid");
+            cJSON *passwdItem  = cJSON_GetObjectItem(cmdItem, "passwd");
+            cJSON *awsUrlItem  = cJSON_GetObjectItem(cmdItem, "aws_url");
+            cJSON *awsIotItem  = cJSON_GetObjectItem(cmdItem, "aws_iot");
+
+            /* 1. ssid 必须与 passwd 成对且非空（与旧逻辑一致） */
+            if (!ssidItem   || !ssidItem->valuestring   || ssidItem->valuestring[0] == '\0' ||
+                !passwdItem || !passwdItem->valuestring || passwdItem->valuestring[0] == '\0')
+            {
+                ESP_LOGE(TAG, "config rejected: ssid/passwd missing");
+                cJSON_Delete(firstItem);
+                return 0;
+            }
+
+            /* 2. 写入内存；aws_url/aws_iot 缺省时保持原值 */
+            memset(device_info->wifi.one_key_config.ssid, 0, 32);
+            strncpy(device_info->wifi.one_key_config.ssid, ssidItem->valuestring, 31);
+            memset(device_info->wifi.one_key_config.passwd, 0, 64);
+            strncpy(device_info->wifi.one_key_config.passwd, passwdItem->valuestring, 63);
+            if (awsUrlItem && awsUrlItem->valuestring && awsUrlItem->valuestring[0] != '\0') {
+                memset(device_info->aws_url, 0, sizeof(device_info->aws_url));
+                strncpy(device_info->aws_url, awsUrlItem->valuestring, sizeof(device_info->aws_url) - 1U);
+            }
+            if (awsIotItem && awsIotItem->valuestring && awsIotItem->valuestring[0] != '\0') {
+                memset(device_info->aws_iot, 0, sizeof(device_info->aws_iot));
+                strncpy(device_info->aws_iot, awsIotItem->valuestring, sizeof(device_info->aws_iot) - 1U);
+            }
+            ESP_LOGI(BLE_LOG_TAG, "app config: ssid=%s aws_url=%s aws_iot=%s",
+                     device_info->wifi.one_key_config.ssid, device_info->aws_url, device_info->aws_iot);
+
+            /* 3. 完整配网流程：停 MQTT → 断 WiFi → 换凭据重启重连 */
+            if (get_mqtt_status())
+            {
+                esp_mqtt_client_stop(client);
+                set_mqtt_status(0);
+            }
+            if (get_wifi_status())
+            {
+                ESP_ERROR_CHECK(esp_wifi_disconnect());
+            }
+
+            set_wifi_status(WIFI_STATUS_WAITING);
+            memset(wifi_config.sta.ssid, 0, 32);
+            memset(wifi_config.sta.password, 0, 64);
+            strncpy((char *)wifi_config.sta.ssid, device_info->wifi.one_key_config.ssid, sizeof(wifi_config.sta.ssid) - 1);
+            strncpy((char *)wifi_config.sta.password, device_info->wifi.one_key_config.passwd, sizeof(wifi_config.sta.password) - 1);
+            ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+
+            set_one_key_config_wifi_status(1);   /* 配网中：GOT_IP 回 wifiOk，MQTT 连上后落盘并回 mqttOk */
+            ESP_ERROR_CHECK(esp_wifi_stop());
+
+            s_retry_num = 0;
+            ESP_ERROR_CHECK(esp_wifi_start());
+
+            cJSON_Delete(firstItem);
+            return 1;
         }
         else if (ble_type == 4)
         {
@@ -410,7 +487,7 @@ int ble_data_parser_cb(uint8_t *data)
                          device_info->utc.time_stamp,
                          device_info->sensor_ver[0] ? device_info->sensor_ver : "");
 
-                printf("sensorVersion = %s \n",temp);
+                APP_LOG_DEBUG("sensorVersion = %s \n",temp);
                 (void)ble_notify_send((uint8_t *)temp, (uint16_t)strlen(temp));
             }
         }
@@ -430,9 +507,36 @@ int ble_data_parser_cb(uint8_t *data)
                          "\"cmd\":\"%s\",\"back\":\"%s\"}",
                          device_info->id, device_info->utc.time_stamp,
                          cmdItem->valuestring, cli_back);
-                printf("ble deviceCli %s back=%s\n", cmdItem->valuestring, cli_back);
+                APP_LOG_DEBUG("ble deviceCli %s back=%s\n", cmdItem->valuestring, cli_back);
                 (void)ble_notify_send((uint8_t *)temp, (uint16_t)strlen(temp));
             }
+        }
+        else if (ble_type == 19)
+        {
+            /* BLE MQTT 诊断查询：随时可查，不依赖是否处于配网流程。
+             * 返回当前链路状态 + 最近一次 MQTT 失败的具体原因（与串口日志同源） */
+            mqtt_diag_t diag = {0};
+            char err[96];
+            char temp[384] = {0};
+
+            (void)use_wifi_mqtt_get_diag(&diag);
+            (void)use_wifi_mqtt_diag_brief(&diag, err, sizeof(err));
+            snprintf(temp, sizeof(temp),
+                     "{\"id\":\"%s\",\"ts\":%d,\"type\":19,\"cmd\":\"mqttDiag\","
+                     "\"state\":\"%s\",\"sntp\":%d,\"started\":%d,\"retry\":%d,"
+                     "\"rssi\":%d,\"ip\":\"%s\",\"err\":\"%s\","
+                     "\"errType\":\"%s\",\"errCode\":%d,\"cert\":%d,\"since\":%lu}",
+                     device_info->id, device_info->utc.time_stamp,
+                     diag.connected ? "connected" : "disconnected",
+                     diag.sntp_synced ? 1 : 0, diag.started ? 1 : 0,
+                     diag.retry, (int)diag.rssi, diag.ip, err,
+                     use_wifi_mqtt_diag_type(&diag),
+                     use_wifi_mqtt_diag_code(&diag), diag.cert_flags,
+                     (unsigned long)diag.err_uptime_s);
+            ESP_LOGI(BLE_LOG_TAG, "mqttDiag state=%d sntp=%d started=%d errType=%s errCode=%d err=%s",
+                     diag.connected, diag.sntp_synced, diag.started,
+                     use_wifi_mqtt_diag_type(&diag), use_wifi_mqtt_diag_code(&diag), err);
+            (void)ble_notify_send((uint8_t *)temp, (uint16_t)strlen(temp));
         }
         else if (ble_type == 5)
         {
@@ -448,7 +552,7 @@ int ble_data_parser_cb(uint8_t *data)
                 (void)sensor_ota_bc(NULL);
                 sprintf(temp,"{\"id\":\"%s\",\"ts\":%d,\"type\":5,\"sdate\":\"sensor OTA not supported yet\"}",
                         device_info->id, device_info->utc.time_stamp);
-                printf("sensorUpgrade = %s \n",temp);
+                APP_LOG_DEBUG("sensorUpgrade = %s \n",temp);
                 (void)ble_notify_send((uint8_t *)temp, (uint16_t)strlen(temp));
             }
         }
@@ -472,7 +576,7 @@ int ble_data_parser_cb(uint8_t *data)
             {
                 mqtt_ble_data_parser_cb(cmd_bin);
             } else {
-                printf("head error\n");
+                APP_LOG_DEBUG("head error\n");
             }
         }
 
@@ -484,7 +588,8 @@ int ble_data_parser_cb(uint8_t *data)
 void one_key_config_wifi_task(void *pv)
 {
     uint8_t enevt_id;
-    char temp[100] = {0};
+    /* mqttFail 会附带错误摘要（err/errType/errCode/retry），预留足够长度 */
+    char temp[320] = {0};
     while (1)
     {
         if (xQueueReceive(device_info->wifi.one_key_config.xQueue, &enevt_id, portMAX_DELAY))
@@ -492,25 +597,37 @@ void one_key_config_wifi_task(void *pv)
             switch (enevt_id)
             {
             case wifi_ok:
-                sprintf(temp,"{\"id\":\"%s\",\"ts\":%d,\"type\":3,\"state\":\"wifiOk\"}",
-                                                                                    device_info->id,
-                                                                                    device_info->utc.time_stamp);
+                snprintf(temp, sizeof(temp),
+                         "{\"id\":\"%s\",\"ts\":%d,\"type\":3,\"state\":\"wifiOk\"}",
+                         device_info->id, device_info->utc.time_stamp);
                 break;
             case wifi_fail:
-                sprintf(temp,"{\"id\":\"%s\",\"ts\":%d,\"type\":3,\"state\":\"wifiFail\"}",
-                                                                                    device_info->id,
-                                                                                    device_info->utc.time_stamp);
+                snprintf(temp, sizeof(temp),
+                         "{\"id\":\"%s\",\"ts\":%d,\"type\":3,\"state\":\"wifiFail\"}",
+                         device_info->id, device_info->utc.time_stamp);
                 break;
             case mqtt_ok:
-                sprintf(temp,"{\"id\":\"%s\",\"ts\":%d,\"type\":3,\"state\":\"mqttOk\"}",
-                                                                                    device_info->id,
-                                                                                    device_info->utc.time_stamp);                                                               
+                snprintf(temp, sizeof(temp),
+                         "{\"id\":\"%s\",\"ts\":%d,\"type\":3,\"state\":\"mqttOk\"}",
+                         device_info->id, device_info->utc.time_stamp);
                 break;
             case mqtt_fail:
-                sprintf(temp,"{\"id\":\"%s\",\"ts\":%d,\"type\":3,\"state\":\"mqttFail\"}",
-                                                                                    device_info->id,
-                                                                                    device_info->utc.time_stamp);
+            {
+                /* 把 use_wifi 里保存的错误快照转成短文本一起发给 App：
+                 * err=可读原因, errType=DNS/TCP/TLS/CERT/AUTH/WIFI/..., errCode=原始码 */
+                mqtt_diag_t diag = {0};
+                char err[96];
+
+                (void)use_wifi_mqtt_get_diag(&diag);
+                (void)use_wifi_mqtt_diag_brief(&diag, err, sizeof(err));
+                snprintf(temp, sizeof(temp),
+                         "{\"id\":\"%s\",\"ts\":%d,\"type\":3,\"state\":\"mqttFail\","
+                         "\"err\":\"%s\",\"errType\":\"%s\",\"errCode\":%d,\"retry\":%d}",
+                         device_info->id, device_info->utc.time_stamp,
+                         err, use_wifi_mqtt_diag_type(&diag),
+                         use_wifi_mqtt_diag_code(&diag), diag.retry);
                 break;
+            }
             default:
                 break;
             }
@@ -570,7 +687,7 @@ static bool su3_mqtt_publish_sleep(const char *json)
             mqtt_send_mutex = false;
             /* 只打摘要，避免整包 JSON printf 占 CPU/串口导致后续 report topic 丢帧 */
             printf("sleep/put ok bytes=%u\n", (unsigned)strlen(json));
-            esp_mqtt_client_publish(client, user_sleep_data_publish_topic,
+            mqtt_publish_checked(user_sleep_data_publish_topic,
                                     json, (int)strlen(json), 0, 0);
             mqtt_send_mutex = true;
             return true;
@@ -742,7 +859,7 @@ static void su3_sleep_up_start(void)
     }
     /* 栈偏大：cJSON 组大包 */
     xTaskCreatePinnedToCore(su3_sleep_up_task, "sleep_up", 8192, NULL, 5, NULL, 1);
-    ESP_LOGI(TAG, "sleep_up worker started");
+    APP_LOG_DEBUG(TAG, "sleep_up worker started");
 }
 void snoring_detection_func(void)
 {
@@ -800,8 +917,8 @@ void data_display_task(void *pv)
 {
     while(1)
     {
-        ESP_LOGI(TAG, "/*======111=====================data display===============%d===========*/",0);
-        ESP_LOGI(TAG, "version:%s,id:%s,dataUpOn %d,sensorOta %d,sensor_ver:%s,current_report L:%s R:%s",
+        APP_LOG_DEBUG(TAG, "/*======111=====================data display===============%d===========*/",0);
+        APP_LOG_DEBUG(TAG, "version:%s,id:%s,dataUpOn %d,sensorOta %d,sensor_ver:%s,current_report L:%s R:%s",
                  device_info->ota.running_version,
                  device_info->id,
                  device_info->data_up_switch,
@@ -809,14 +926,14 @@ void data_display_task(void *pv)
                  device_info->sensor_ver[0] ? device_info->sensor_ver : "(empty)",
                  s_last_report[SU3_SIDE_LEFT][0] ? s_last_report[SU3_SIDE_LEFT] : "NONE",
                  s_last_report[SU3_SIDE_RIGHT][0] ? s_last_report[SU3_SIDE_RIGHT] : "NONE");
-        ESP_LOGI(TAG, "5s-->num:%d\tstatus:[%d][%d][%d][%d][%d]\theart:%d\tbreath:%d dev-time:%d id:%s",user_5s_sensor_info->sequence, user_5s_sensor_info->status[0],
+        APP_LOG_DEBUG(TAG, "5s-->num:%d\tstatus:[%d][%d][%d][%d][%d]\theart:%d\tbreath:%d dev-time:%d id:%s",user_5s_sensor_info->sequence, user_5s_sensor_info->status[0],
                                                                                                 user_5s_sensor_info->status[1],
                                                                                                 user_5s_sensor_info->status[2],
                                                                                                 user_5s_sensor_info->status[3],
                                                                                                 user_5s_sensor_info->status[4],
                                                                                                 user_5s_sensor_info->heartbeat,
                                                                                                 user_5s_sensor_info->breathRate,user_5s_sensor_info->timestamp,user_5s_sensor_info->device_id); //test 
-        ESP_LOGI(TAG, "60s-->num:%d\ton_off_bed:%d\theart:%d\tbreath:%d\tMmin:%d\tMmean:%d\tNSD:%d\tNpd:%d\tSBP:%d\tDBP:%d", 
+        APP_LOG_DEBUG(TAG, "60s-->num:%d\ton_off_bed:%d\theart:%d\tbreath:%d\tMmin:%d\tMmean:%d\tNSD:%d\tNpd:%d\tSBP:%d\tDBP:%d", 
                                                                                                 user_60s_sensor_info->sequence, 
                                                                                                 user_60s_sensor_info->on_off_bed,
                                                                                                 user_60s_sensor_info->heartbeat,
@@ -828,11 +945,11 @@ void data_display_task(void *pv)
                                                                                                 user_60s_sensor_info->SBP,
                                                                                                 user_60s_sensor_info->DBP);
 
-        ESP_LOGI(TAG, "wifi:%d\tmqtt:%d\tble:%d\ttime:%d\tsetupLR:%d/%d",device_info->wifi.flag, device_info->aliyun.flag,device_info->ble->flag,device_info->utc.flag,
+        APP_LOG_DEBUG(TAG, "wifi:%d\tmqtt:%d\tble:%d\ttime:%d\tsetupLR:%d/%d",device_info->wifi.flag, device_info->aliyun.flag,device_info->ble->flag,device_info->utc.flag,
                  (int)g_su3_sensor[0].setup_done, (int)g_su3_sensor[1].setup_done);
         if(device_info->utc.flag)
         {
-            ESP_LOGI(TAG, "%d-%02d-%02d %02d:%02d:%02d  %02d %d", human_year ,human_mon, ti.tm_mday, ti.tm_hour, ti.tm_min, ti.tm_sec , ti.tm_wday, device_info->utc.time_stamp);
+            APP_LOG_DEBUG(TAG, "%d-%02d-%02d %02d:%02d:%02d  %02d %d", human_year ,human_mon, ti.tm_mday, ti.tm_hour, ti.tm_min, ti.tm_sec , ti.tm_wday, device_info->utc.time_stamp);
         }
 
         vTaskDelay(5000 / portTICK_PERIOD_MS);
@@ -879,8 +996,7 @@ bool su3_mqtt_id_belong(const char *mqtt_id)
             return false;
         }
     }
-    return (mqtt_id[7] == '0' &&
-            (mqtt_id[8] == '0' || mqtt_id[8] == '3' || mqtt_id[8] == '6'));
+    return (mqtt_id[8] == '0' || mqtt_id[8] == '3' || mqtt_id[8] == '6');
 }
 
 static void su3_json_escape(const char *in, char *out, size_t out_len)
@@ -930,7 +1046,7 @@ static void su3_cli_reply(const char *id, const char *cmd, const char *back, uin
                      id, device_info->utc.time_stamp, device_info->aws_iot,
                      cmd ? cmd : "", back_esc);
         if (n > 0 && (size_t)n < sizeof(json) && client != NULL) {
-            esp_mqtt_client_publish(client, user_cli_data_publish_topic, json, strlen(json), 0, 0);
+            mqtt_publish_checked(user_cli_data_publish_topic, json, strlen(json), 0, 0);
             if (cmd != NULL && strcmp(cmd, "list") == 0) {
                 ESP_LOGI(TAG, "cli/put list id=%s bytes=%d", id, n);
             }
@@ -1000,7 +1116,7 @@ static void su3_cli_one_side(su3_side_t side, const char *cmd, char *rsp, size_t
         char fire[24];
         snprintf(fire, sizeof(fire), "report %d", atoi(cmd + 6));
         err = su3_cli_fire(dest, fire);
-        ESP_LOGI(TAG, "cli fire side=%d dest=0x%02X err=%s",
+        APP_LOG_DEBUG(TAG, "cli fire side=%d dest=0x%02X err=%s",
                  (int)side, dest, esp_err_to_name(err));
         strncpy(rsp, "ok", rsp_len - 1U);
         rsp[rsp_len - 1U] = '\0';
@@ -1023,7 +1139,7 @@ static void su3_cli_one_side(su3_side_t side, const char *cmd, char *rsp, size_t
         }
     } else if (cmd != NULL && strcmp(cmd, "list") == 0) {
         su3_format_list_headers(rsp);
-        ESP_LOGI(TAG, "list headers side=%d len=%u", (int)side, (unsigned)strlen(rsp));
+        APP_LOG_DEBUG(TAG, "list headers side=%d len=%u", (int)side, (unsigned)strlen(rsp));
     }
 }
 
@@ -1069,7 +1185,7 @@ static void su3_note_setup_progress(void)
     }
     if (s_setup_both_tick == 0) {
         s_setup_both_tick = xTaskGetTickCount();
-        printf("setup: both ready, defer list/report %us\n",
+        APP_LOG_DEBUG("setup: both ready, defer list/report %us\n",
                (unsigned)(SU3_REPORT_SYNC_SETTLE_MS / 1000U));
     }
 }
@@ -1131,7 +1247,7 @@ static void su3_run_sensor_cli(const char *mqtt_id, const char *cmd, uint8_t rep
             s_json_report_name[SU3_SIDE_RIGHT][sizeof(s_json_report_name[0]) - 1U] = '\0';
         }
     }
-    ESP_LOGI(TAG, "cli exec id=%s cmd=\"%s\" L=%d R=%d via=0x%x",
+    APP_LOG_DEBUG(TAG, "cli exec id=%s cmd=\"%s\" L=%d R=%d via=0x%x",
              mqtt_id, cmd, (int)do_left, (int)do_right, reply_via);
 
     if (do_left) {
@@ -1384,7 +1500,7 @@ static void su3_report_nvs_load(void)
     }
     nvs_close(h);
     strncpy(device_info->report, s_last_report[SU3_SIDE_LEFT], sizeof(device_info->report) - 1U);
-    ESP_LOGI(TAG, "report cursor L=\"%s\" R=\"%s\"",
+    ESP_LOGI(FLASH_LOG_TAG, "report cursor L=\"%s\" R=\"%s\"",
              s_last_report[SU3_SIDE_LEFT], s_last_report[SU3_SIDE_RIGHT]);
 }
 
@@ -1407,6 +1523,8 @@ static void su3_report_nvs_save(int side, const char *name)
     (void)nvs_set_str(h, su3_report_nvs_key(side), s_last_report[side]);
     (void)nvs_commit(h);
     nvs_close(h);
+    ESP_LOGI(FLASH_LOG_TAG, "report cursor saved side=%d name=%s",
+             (int)side, name ? name : "(null)");
 }
 
 /** 解析 list 文本为报告名行，返回条数 */
@@ -1499,7 +1617,7 @@ static void su3_report_sync_side(int side)
                  side_id, device_info->utc.time_stamp, device_info->aws_iot, names[i]);
         if (get_mqtt_status() && device_info->data_up_switch) {
             // ESP_LOGI(TAG, "mqtt put %s\n%s\n", user_sleep_data_publish_topic, json);
-            esp_mqtt_client_publish(client, user_sleep_data_publish_topic, json, strlen(json), 0, 0);
+            mqtt_publish_checked(user_sleep_data_publish_topic, json, strlen(json), 0, 0);
         }
 
         ESP_LOGI(TAG, "report pull side=%d %s", side, names[i]);
@@ -1521,9 +1639,9 @@ static void su3_report_sync_side(int side)
         memset(rsp, 0, sizeof(rsp));
         if (su3_cli_exec(dest, "set mode 4", rsp, sizeof(rsp), 3000) == ESP_OK &&
             rsp[0] != '\0' && strncmp(rsp, "ok", 2) == 0) {
-            printf("report sync: mode4 restore ok side=%d\n", side);
+            APP_LOG_DEBUG("report sync: mode4 restore ok side=%d\n", side);
         } else {
-            printf("report sync: mode4 restore fail side=%d\n", side);
+            APP_LOG_DEBUG("report sync: mode4 restore fail side=%d\n", side);
         }
     }
 }
@@ -1551,7 +1669,7 @@ static void su3_report_sync_once(void)
         return;
     }
     if (!su3_setup_both_done()) {
-        ESP_LOGD(TAG, "report sync skip: setupLR=%d/%d",
+        APP_LOG_DEBUG(TAG, "report sync skip: setupLR=%d/%d",
                  (int)g_su3_sensor[0].setup_done,
                  (int)g_su3_sensor[1].setup_done);
         return;
@@ -1571,7 +1689,7 @@ static void su3_report_sync_task(void *pv)
     while (!su3_report_sync_settle_ready()) {
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
-    ESP_LOGI(TAG, "report sync armed (setupLR=1/1, settle %us)",
+    APP_LOG_DEBUG(TAG, "report sync armed (setupLR=1/1, settle %us)",
              (unsigned)(SU3_REPORT_SYNC_SETTLE_MS / 1000U));
     if (s_report_sync_deferred ||
         (get_mqtt_status() && get_5s_flag && device_info->utc.flag)) {
@@ -1600,11 +1718,11 @@ void utc_get_task(void *pv)
         vTaskDelay(pdMS_TO_TICKS(200));
     }
     if (sntp_get_sync_status() != SNTP_SYNC_STATUS_COMPLETED) {
-        printf("[UTC] SNTP 同步失败 or 未完成\n");
+        APP_LOG_DEBUG("[UTC] SNTP 同步失败 or 未完成\n");
         vTaskDelay(pdMS_TO_TICKS(5000));
         esp_restart();
     }
-    printf("[UTC] SNTP ok, board clock refresh only\n");
+    APP_LOG_DEBUG("[UTC] SNTP ok, board clock refresh only\n");
 
     while (1) {
         time(&now);
@@ -1637,7 +1755,7 @@ void prepare_mfp_command(uint8_t type, uint32_t keys, uint8_t pwm, uint8_t tmr)
 
     switch(type) {
         case KEYS_TYPE_NORMAL:
-            printf("KEYS_TYPE_NORMAL\n");
+            APP_LOG_DEBUG("KEYS_TYPE_NORMAL\n");
             g_Sync_TX.PlugInPacket_Normal.length   = 0x05;  // 数据部分长度
             g_Sync_TX.PlugInPacket_Normal.type     = 0x01;  // 固定类型
             g_Sync_TX.PlugInPacket_Normal.keys     = keys;  // 设置不同的命令键值
@@ -1646,7 +1764,7 @@ void prepare_mfp_command(uint8_t type, uint32_t keys, uint8_t pwm, uint8_t tmr)
             break;
 
         case KEYS_TYPE_SOFT_START:
-            printf("KEYS_TYPE_SOFT_START\n");
+            APP_LOG_DEBUG("KEYS_TYPE_SOFT_START\n");
             g_Sync_TX.PlugInPacket_SlowStart.length   = 0x07;  // 数据部分长度
             g_Sync_TX.PlugInPacket_SlowStart.type     = 0x01;  // 固定类型
             g_Sync_TX.PlugInPacket_SlowStart.keys     = keys;  // 设置不同的命令键值
@@ -1661,7 +1779,7 @@ void prepare_mfp_command(uint8_t type, uint32_t keys, uint8_t pwm, uint8_t tmr)
             break;
 
         case KEYS_TYPE_MASSAGE:
-            printf("KEYS_TYPE_MASSAGE\n");
+            APP_LOG_DEBUG("KEYS_TYPE_MASSAGE\n");
             g_Sync_TX.PlugInPacket_MASSAGE.length   = 0x0a;     // 数据部分长度
             g_Sync_TX.PlugInPacket_MASSAGE.type     = 0x01;     // 固定类型
             g_Sync_TX.PlugInPacket_MASSAGE.keys     = keys;     // 设置不同的命令键值
@@ -1706,7 +1824,7 @@ void handle_snore_trigger(bool is_demo)
             }
         }
 
-        printf("触发打鼾干预%s: triggered = %d, 正在干预: in_progress = %d \r\n", 
+        APP_LOG_DEBUG("触发打鼾干预%s: triggered = %d, 正在干预: in_progress = %d \r\n", 
                is_demo ? "(演示)" : "", 
                is_demo ? device_info->snore->snore_state.triggered_flag_demo : device_info->snore->snore_state.triggered_flag, 
                device_info->snore->snore_state.is_intervening);
@@ -1748,13 +1866,13 @@ void handle_snore_trigger(bool is_demo)
                                         device_info->snore->snore_state.last_triggered_time_s,
                                         device_info->snore->snore_state.is_intervening);
             
-            printf("上报打鼾干预数据: %s\n", send_json_value);
+            APP_LOG_DEBUG("上报打鼾干预数据: %s\n", send_json_value);
 
             // MQTT 发送
             if (get_mqtt_status()) {
                 if (mqtt_send_mutex == true) {
                     mqtt_send_mutex = false;
-                    esp_mqtt_client_publish(client, mc_cli_data_publish_topic, (char *)send_json_value, strlen((char *)send_json_value), 0, 0);
+                    mqtt_publish_checked(mc_cli_data_publish_topic, (char *)send_json_value, strlen((char *)send_json_value), 0, 0);
                     mqtt_send_mutex = true;
                 }
             }
@@ -1764,7 +1882,7 @@ void handle_snore_trigger(bool is_demo)
         uint32_t up_hold_time = is_demo ? snore_parameters_demo.up_hold_time_s : device_info->snore->snore_parameters.up_hold_time_s;
 
         if ((device_info->utc.time_stamp - device_info->snore->snore_state.last_triggered_time_s) >= up_hold_time) {
-            printf("打鼾干预结束%s: triggered = %d, 正在干预: in_progress = %d \r\n", 
+            APP_LOG_DEBUG("打鼾干预结束%s: triggered = %d, 正在干预: in_progress = %d \r\n", 
                 is_demo ? "(演示)" : "", 
                 is_demo ? device_info->snore->snore_state.triggered_flag_demo : device_info->snore->snore_state.triggered_flag, 
                 device_info->snore->snore_state.is_intervening);
@@ -1811,13 +1929,13 @@ void handle_snore_trigger(bool is_demo)
                                         device_info->snore->snore_state.last_triggered_time_s,
                                         device_info->snore->snore_state.is_intervening);
                 
-                printf("上报打鼾干预数据(结束): %s\n", send_json_value);
+                APP_LOG_DEBUG("上报打鼾干预数据(结束): %s\n", send_json_value);
 
                 // MQTT 发送
                 if (get_mqtt_status()) {
                     if (mqtt_send_mutex == true) {
                         mqtt_send_mutex = false;
-                        esp_mqtt_client_publish(client, mc_cli_data_publish_topic, (char *)send_json_value, strlen((char *)send_json_value), 0, 0);
+                        mqtt_publish_checked(mc_cli_data_publish_topic, (char *)send_json_value, strlen((char *)send_json_value), 0, 0);
                         mqtt_send_mutex = true;
                     }
                 }
@@ -1883,7 +2001,7 @@ void ble_up_controlbox_data(uint8_t up_type) {
         device_info->aws_iot, hex_str);
     
     if (len < 0 || (size_t)len >= sizeof(json_buf)) {
-        printf("JSON 构建失败或缓冲区不足\n");
+        APP_LOG_DEBUG("JSON 构建失败或缓冲区不足\n");
         return;
     }
 
@@ -1896,7 +2014,7 @@ void ble_up_controlbox_data(uint8_t up_type) {
     if(up_type == 1 && get_mqtt_status()) {
         if(mqtt_send_mutex == true) {
             mqtt_send_mutex = false;
-            esp_mqtt_client_publish(client, mc_cli_data_publish_topic, (char *)json_buf, strlen((char *)json_buf), 0, 0);
+            mqtt_publish_checked(mc_cli_data_publish_topic, (char *)json_buf, strlen((char *)json_buf), 0, 0);
             mqtt_send_mutex = true;
         }
         // printf("mqtt put hex_str: %s\n", hex_str);
@@ -1934,12 +2052,12 @@ void mfp_datareceive_handler(uint8_t *p, uint16_t len)
 
 #if ENABLE_MFP_DETAIL_LOG
     static uint32_t rx_count = 0;
-    printf("[RX#%u] recv %d bytes, total=%d\n", ++rx_count, len, count + len);
+    APP_LOG_DEBUG("[RX#%u] recv %d bytes, total=%d\n", ++rx_count, len, count + len);
 #endif
 
     // 缓冲区溢出保护（防御性编程）
     if (count + len > MAX_BUF_SIZE) {
-        printf("[MFP_RX] ERROR: Buffer overflow! count=%d + len=%d > %d, reset\n", 
+        APP_LOG_DEBUG("[MFP_RX] ERROR: Buffer overflow! count=%d + len=%d > %d, reset\n", 
                count, len, MAX_BUF_SIZE);
         count = 0;
         memset(g_Sync_RX.rawData, 0, sizeof(g_Sync_RX.rawData));
@@ -1955,7 +2073,7 @@ void mfp_datareceive_handler(uint8_t *p, uint16_t len)
 
         // 长度范围判断，防止乱包
         if (frame_len > 80 || frame_len < 30) {
-            printf("[MFP_RX] ERROR: Invalid frame_len=%d! Reset (probable stray byte)\n", frame_len);
+            APP_LOG_DEBUG("[MFP_RX] ERROR: Invalid frame_len=%d! Reset (probable stray byte)\n", frame_len);
             count = 0;
             memset(g_Sync_RX.rawData, 0, sizeof(g_Sync_RX.rawData));
             return;
@@ -1977,12 +2095,12 @@ void mfp_datareceive_handler(uint8_t *p, uint16_t len)
                    //  printf("[RX#%u] CRC OK, saved to parsed buffer, len=%d\n", rx_count, g_MFP_Parsed_Len);
 #endif
                 } else {
-                    printf("[MFP_RX] WARNING: Failed to acquire mutex or mutex not initialized\n");
+                    APP_LOG_DEBUG("[MFP_RX] WARNING: Failed to acquire mutex or mutex not initialized\n");
                 }
                 
                 mfp_queue_pop_send();
             } else {
-                printf("[MFP_RX] CRC FAIL! calc=%02X recv=%02X\n", checkSum, checkSum1);
+                APP_LOG_DEBUG("[MFP_RX] CRC FAIL! calc=%02X recv=%02X\n", checkSum, checkSum1);
             }
             
             // 清空接收缓冲区，为下一帧做准备
@@ -1991,7 +2109,7 @@ void mfp_datareceive_handler(uint8_t *p, uint16_t len)
         }
 #if ENABLE_MFP_DETAIL_LOG
         else {
-            printf("[RX#%u] Wait more: %d < %d\n", rx_count, count, frame_len + 3);
+            APP_LOG_DEBUG("[RX#%u] Wait more: %d < %d\n", rx_count, count, frame_len + 3);
         }
 #endif
     }
@@ -2038,7 +2156,7 @@ static void MFP_DataReceive_task(void *arg)
             //Event of UART receving data
             case UART_DATA:
 #if DEBUG_MFP_UART_RX_LOG
-                printf("MFP_U2 UART_DATA read_bytes=%d (buf_max=%d)\n", (int)event.size, BUF_SIZE);
+                APP_LOG_DEBUG("MFP_U2 UART_DATA read_bytes=%d (buf_max=%d)\n", (int)event.size, BUF_SIZE);
 #endif
                 uart_read_bytes(ECHO_UART_PORT_NUM, dtmp, event.size, portMAX_DELAY);
                 mfp_datareceive_handler(dtmp,event.size);   // 一次性收完一帧
@@ -2047,7 +2165,7 @@ static void MFP_DataReceive_task(void *arg)
                 break;
             //Event of HW FIFO overflow detected
             case UART_FIFO_OVF:
-                ESP_LOGI(TAG, "hw fifo overflow");
+                APP_LOG_DEBUG(TAG, "hw fifo overflow");
                 // If fifo overflow happened, you should consider adding flow control for your application.
                 // The ISR has already reset the rx FIFO,
                 // As an example, we directly flush the rx buffer here in order to read more data.
@@ -2056,7 +2174,7 @@ static void MFP_DataReceive_task(void *arg)
                 break;
             //Event of UART ring buffer full
             case UART_BUFFER_FULL:
-                ESP_LOGI(TAG, "ring buffer full");
+                APP_LOG_DEBUG(TAG, "ring buffer full");
                 // If buffer full happened, you should consider increasing your buffer size
                 // As an example, we directly flush the rx buffer here in order to read more data.
                 uart_flush_input(ECHO_UART_PORT_NUM);
@@ -2064,24 +2182,24 @@ static void MFP_DataReceive_task(void *arg)
                 break;
             //Event of UART RX break detected
             case UART_BREAK:
-                ESP_LOGI(TAG, "uart rx break");
+                APP_LOG_DEBUG(TAG, "uart rx break");
                 break;
             //Event of UART parity check error
             case UART_PARITY_ERR:
-                ESP_LOGI(TAG, "uart parity error");
+                APP_LOG_DEBUG(TAG, "uart parity error");
                 // uart_flush_input(ECHO_UART_PORT_NUM);  // 清空当前错误帧
                 break;
             //Event of UART frame error
             case UART_FRAME_ERR:
-                ESP_LOGI(TAG, "uart frame error");
+                APP_LOG_DEBUG(TAG, "uart frame error");
                 break;
             //UART_PATTERN_DET
             case UART_PATTERN_DET:
-                ESP_LOGI(TAG, "uart pattern detected");
+                APP_LOG_DEBUG(TAG, "uart pattern detected");
                 break;
             //Others
             default:
-                ESP_LOGI(TAG, "uart event type: %d", event.type);
+                APP_LOG_DEBUG(TAG, "uart event type: %d", event.type);
                 break;
             }
         }            
@@ -2129,7 +2247,7 @@ int mqtt_ble_data_parser_cb(uint8_t *data)
                 {
                     send_json_value = (char *)malloc(512);
                     if (send_json_value == NULL) {
-                        printf("内存分配失败！\n");
+                        APP_LOG_DEBUG("内存分配失败！\n");
                         return -1;
                     }
                     memset(send_json_value, 0, 512);
@@ -2164,7 +2282,7 @@ int mqtt_ble_data_parser_cb(uint8_t *data)
                     if (get_mqtt_status()) {
                         if (mqtt_send_mutex == true) {
                             mqtt_send_mutex = false;
-                            esp_mqtt_client_publish(client, mc_cli_data_publish_topic, (char *)send_json_value, strlen((char *)send_json_value), 0, 0);
+                            mqtt_publish_checked(mc_cli_data_publish_topic, (char *)send_json_value, strlen((char *)send_json_value), 0, 0);
                             mqtt_send_mutex = true;
                         }
                     }
@@ -2177,7 +2295,7 @@ int mqtt_ble_data_parser_cb(uint8_t *data)
                     MFP_Cmd(data[4],1);
                 }else if(data[4] == 0x04) // 闹钟指令控制
                 {
-                    printf("闹钟指令控制 \r\n");
+                    APP_LOG_DEBUG("闹钟指令控制 \r\n");
                     /* APP 下发闹钟指令后，120s 内禁止新的打鼾干预触发（不打断当前干预） */
                     snore_blocked_until_s = (uint32_t)(xTaskGetTickCount() / pdMS_TO_TICKS(1000)) + 120;
                 }
@@ -2202,7 +2320,7 @@ int mqtt_ble_data_parser_cb(uint8_t *data)
                 break;
 
             case 0x02:
-                printf("演示流程 \r\n");
+                APP_LOG_DEBUG("演示流程 \r\n");
                 snore_parameters_demo.up_hold_time_s = ((uint32_t)data[5] << 24) | ((uint32_t)data[6] << 16) | ((uint32_t)data[7] << 8)  | ((uint32_t)data[8]);
                 snore_parameters_demo.threshold_5s = data[9];
                 snore_parameters_demo.threshold_5s = data[10];
@@ -2210,7 +2328,7 @@ int mqtt_ble_data_parser_cb(uint8_t *data)
                 snore_parameters_demo.tmr = data[12];
                 
                 device_info->snore->snore_state.triggered_flag_demo = true;  // 演示触发标志
-                printf("snore_demo: up_hold_time_s = %d, threshold_5s = %d, threshold = %d, pwm = %d, tmr = %d\n",snore_parameters_demo.up_hold_time_s,
+                APP_LOG_DEBUG("snore_demo: up_hold_time_s = %d, threshold_5s = %d, threshold = %d, pwm = %d, tmr = %d\n",snore_parameters_demo.up_hold_time_s,
                                                                                                 snore_parameters_demo.threshold_5s,
                                                                                                 snore_parameters_demo.threshold,
                                                                                                 snore_parameters_demo.pwm,
@@ -2220,14 +2338,14 @@ int mqtt_ble_data_parser_cb(uint8_t *data)
                 break;
                 
             case 0x03:
-                printf("参数设置 \r\n");
+                APP_LOG_DEBUG("参数设置 \r\n");
                 device_info->snore->snore_parameters.up_hold_time_s = ((uint32_t)data[5] << 24) | ((uint32_t)data[6] << 16) | ((uint32_t)data[7] << 8) | ((uint32_t)data[8]);
                 device_info->snore->snore_parameters.threshold_5s  = data[9];
                 device_info->snore->snore_parameters.threshold     = data[10];       //打鼾包阈值
                 device_info->snore->snore_parameters.pwm           = data[11];
                 device_info->snore->snore_parameters.tmr           = data[12];
 
-                printf("snore: up_hold_time_s = %d, threshold_5s = %d, threshold = %d, pwm = %d, tmr = %d\n",device_info->snore->snore_parameters.up_hold_time_s,
+                APP_LOG_DEBUG("snore: up_hold_time_s = %d, threshold_5s = %d, threshold = %d, pwm = %d, tmr = %d\n",device_info->snore->snore_parameters.up_hold_time_s,
                                                                                                             device_info->snore->snore_parameters.threshold_5s,
                                                                                                             device_info->snore->snore_parameters.threshold,
                                                                                                             device_info->snore->snore_parameters.pwm,
@@ -2240,12 +2358,12 @@ int mqtt_ble_data_parser_cb(uint8_t *data)
                 break;
 
             case 0x04:
-            printf("停止命令 \r\n");
+            APP_LOG_DEBUG("停止命令 \r\n");
                 mfp_tx_queue_clear();                       // 为了避免溢出导致未收到停止，清空队列
                 mfp_queue_push(&data[3], data[2], 2);       // 将数据放入队列
                 break;
             case 0x05:
-            printf("停止命令 \r\n");
+            APP_LOG_DEBUG("停止命令 \r\n");
                 mfp_tx_queue_clear();                       // 为了避免溢出导致未收到停止，清空队列
                 // mfp_queue_push(&data[3], data[2], 2);       // 将数据放入队列
                 break;
@@ -2280,13 +2398,13 @@ void vlsit_task(void *pv){
     {
 
         vTaskList(task_list_buf);
-        printf("Task Name\tStatus\tPrio\tStack\tTaskNum\n");
-        printf("%s\n", task_list_buf);
+        APP_LOG_DEBUG("Task Name\tStatus\tPrio\tStack\tTaskNum\n");
+        APP_LOG_DEBUG("%s\n", task_list_buf);
 
 
         vTaskGetRunTimeStats(task_runtime_buf);
-        printf("Task Name\tTime\t\tPercent\n");
-        printf("%s\n", task_runtime_buf);
+        APP_LOG_DEBUG("Task Name\tTime\t\tPercent\n");
+        APP_LOG_DEBUG("%s\n", task_runtime_buf);
         vTaskDelay(30000 / portTICK_PERIOD_MS);
     }
     vTaskDelete(NULL);
@@ -2350,7 +2468,7 @@ static void su3_module_invalidate_setup(const char *why)
     }
     s_su3_version_cli_done = false;
     su3_note_setup_progress();
-    printf("setup: module invalidate (%s)\n", why ? why : "");
+    APP_LOG_DEBUG("setup: module invalidate (%s)\n", why ? why : "");
 }
 
 static void su3_module_mark_setup_done(void)
@@ -2405,7 +2523,7 @@ static void su3_on_hello(su3_addr_t src, void *user)
     if (su3_setup_both_done()) {
         su3_module_invalidate_setup("hello after ready");
         g_su3_sensor[idx].hello_seen = true;
-        ESP_LOGI(TAG, "hello side=%d src=0x%02X (module re-setup)", idx, src);
+        APP_LOG_DEBUG(TAG, "hello side=%d src=0x%02X (module re-setup)", idx, src);
         return;
     }
     first = !g_su3_sensor[idx].hello_seen;
@@ -2415,10 +2533,10 @@ static void su3_on_hello(su3_addr_t src, void *user)
         g_su3_sensor[SU3_SIDE_RIGHT].need_setup = true;
     }
     if (first) {
-        ESP_LOGI(TAG, "hello side=%d src=0x%02X (module setup)", idx, src);
+        APP_LOG_DEBUG(TAG, "hello side=%d src=0x%02X (module setup)", idx, src);
         return;
     }
-    ESP_LOGD(TAG, "hello side=%d src=0x%02X (dup, need_setup=%d)",
+    APP_LOG_DEBUG(TAG, "hello side=%d src=0x%02X (dup, need_setup=%d)",
              idx, src, (int)su3_mod_need_setup());
 }
 
@@ -2433,7 +2551,7 @@ static void su3_on_cli_push(su3_addr_t src, const char *text, const char *dev_id
         strncpy(g_su3_sensor[idx].device_id, dev_id, sizeof(g_su3_sensor[idx].device_id) - 1);
     }
     if (text != NULL && strstr(text, "list updata") != NULL) {
-        ESP_LOGI(TAG, "list updata side=%d src=0x%02X \"%s\"", idx, src, text);
+        APP_LOG_DEBUG(TAG, "list updata side=%d src=0x%02X \"%s\"", idx, src, text);
         su3_enqueue_list_updata(idx, text);
         su3_report_sync_request();
     }
@@ -2450,7 +2568,7 @@ static void su3_publish_json(const char *topic, const char *json)
         if (mqtt_send_mutex) {
             mqtt_send_mutex = false;
             // ESP_LOGI(TAG, "mqtt put %s\n%s\n", topic, json);
-            esp_mqtt_client_publish(client, topic, json, strlen(json), 0, 0);
+            mqtt_publish_checked(topic, json, strlen(json), 0, 0);
             mqtt_send_mutex = true;
         }
     }
@@ -2592,7 +2710,7 @@ static void su3_publish_60s(int side, const qs_pb_msg_sensor_1min_info *msg)  /*
                  (int)msg->timestamp, msg->on_off_bed, msg->heartbeat, msg->breath_rate,
                  msg->Mmin, msg->Mmean, msg->NSD, msg->Npd, msg->SBP, msg->DBP);
     if (n > 0 && (size_t)n < sizeof(json)) {
-        printf("60s/put side=%d\n%s", side, json);
+        APP_LOG_DEBUG("60s/put side=%d\n%s", side, json);
         su3_publish_json(user_60s_data_publish_topic, json);
     }
 }
@@ -2624,7 +2742,7 @@ static void su3_on_topic(su3_addr_t src, uint8_t topic, const uint8_t *pb_data, 
 
     /* 报告 topic：解码前先打点，用于区分「传感器没发」还是「发了但后面丢/堵」 */
     if (topic >= SU3_TOPIC_SLEEP_CYCLE && topic <= SU3_TOPIC_DBP_RAW) {
-        printf("su3 rx report topic=%u side=%d pb_len=%u\n",
+        APP_LOG_DEBUG("su3 rx report topic=%u side=%d pb_len=%u\n",
                (unsigned)topic, idx, (unsigned)pb_len);
     }
 
@@ -2841,7 +2959,7 @@ static void su3_on_topic(su3_addr_t src, uint8_t topic, const uint8_t *pb_data, 
         return;
     }
 
-    ESP_LOGD(TAG, "topic=%u side=%d pb_len=%u ignored", topic, idx, (unsigned)pb_len);
+    APP_LOG_DEBUG(TAG, "topic=%u side=%d pb_len=%u ignored", topic, idx, (unsigned)pb_len);
 }
 
 /**
@@ -2875,7 +2993,7 @@ static void su3_fetch_version_after_setup(void)
     if (su3_cli_exec(dest, "version", ver, sizeof(ver),
                      SU3_SETUP_CMD_TIMEOUT_MS) == ESP_OK && ver[0] != '\0') {
         su3_sensor_ver_save(ver);
-        ESP_LOGI(TAG, "sensor version cli=%s", device_info->sensor_ver);
+        APP_LOG_DEBUG(TAG, "sensor version cli=%s", device_info->sensor_ver);
         s_su3_version_cli_done = true;
     }
 }
@@ -2919,7 +3037,7 @@ static void su3_setup_task(void *pv)
             last_probe = now;
             g_su3_sensor[SU3_SIDE_LEFT].need_setup = true;
             g_su3_sensor[SU3_SIDE_RIGHT].need_setup = true;
-            ESP_LOGI(TAG, "setup probe module (no hello after %us)",
+            APP_LOG_DEBUG(TAG, "setup probe module (no hello after %us)",
                      (unsigned)(SU3_SETUP_PROBE_DELAY_MS / 1000U));
         } else if (!su3_mod_need_setup() && !device_info->utc.flag) {
             /* 已 mode/devid，等 UTC */
@@ -2934,7 +3052,7 @@ static void su3_setup_task(void *pv)
                 skipped_mode4 = false;
             } else if (su3_any_data_seen()) {
                 skipped_mode4 = true;
-                printf("setup: skip mode4 (data_seen, err=%s)\n",
+                APP_LOG_DEBUG("setup: skip mode4 (data_seen, err=%s)\n",
                        esp_err_to_name(err));
             } else {
                 ESP_LOGW(TAG, "setup mode fail err=%s rsp=\"%.32s\"",
@@ -2955,7 +3073,7 @@ static void su3_setup_task(void *pv)
                              short_id, rsp);
                 } else {
                     su3_set_cli_device_id(short_id);
-                    ESP_LOGI(TAG, "setup set devid ok %s (from %s)",
+                    APP_LOG_DEBUG(TAG, "setup set devid ok %s (from %s)",
                              short_id, device_info->aliyun.device_id);
                 }
             }
@@ -2963,9 +3081,9 @@ static void su3_setup_task(void *pv)
             g_su3_sensor[SU3_SIDE_LEFT].need_setup = false;
             g_su3_sensor[SU3_SIDE_RIGHT].need_setup = false;
             if (skipped_mode4) {
-                printf("setup: mode skipped, try set rtc next\n");
+                APP_LOG_DEBUG("setup: mode skipped, try set rtc next\n");
             } else {
-                ESP_LOGI(TAG, "setup mode ok (module)");
+                APP_LOG_DEBUG(TAG, "setup mode ok (module)");
             }
         }
 
@@ -2989,7 +3107,7 @@ static void su3_setup_task(void *pv)
             if (su3_any_data_seen()) {
                 rtc_fail_cnt++;
                 if (rtc_fail_cnt >= SU3_SETUP_RTC_SOFT_FAIL_MAX) {
-                    printf("setup: soft ok module (data_seen, rtc fail x%u)\n",
+                    APP_LOG_DEBUG("setup: soft ok module (data_seen, rtc fail x%u)\n",
                            (unsigned)rtc_fail_cnt);
                     skipped_mode4 = false;
                     rtc_fail_cnt = 0;
@@ -3006,16 +3124,16 @@ static void su3_setup_task(void *pv)
             err = su3_cli_exec(dest, "set mode 4", rsp, sizeof(rsp),
                                SU3_SETUP_CMD_TIMEOUT_MS);
             if (err == ESP_OK && su3_rsp_is_ok(rsp)) {
-                printf("setup: boost mode4 ok\n");
+                APP_LOG_DEBUG("setup: boost mode4 ok\n");
             } else {
-                printf("setup: boost mode4 skip err=%s (keep setup)\n",
+                APP_LOG_DEBUG("setup: boost mode4 skip err=%s (keep setup)\n",
                        esp_err_to_name(err));
             }
             skipped_mode4 = false;
         }
 
         su3_module_mark_setup_done();
-        ESP_LOGI(TAG, "setup ok (module)");
+        APP_LOG_DEBUG(TAG, "setup ok (module)");
         su3_fetch_version_after_setup();
         vTaskDelay(pdMS_TO_TICKS(200));
     }
@@ -3117,7 +3235,7 @@ void sensor_reboot_config(void)
         g_su3_sensor[SU3_SIDE_RIGHT].need_setup = true;
     }
     su3_note_setup_progress();
-    printf("setup: sensor_reboot_config → module re-setup\n");
+    APP_LOG_DEBUG("setup: sensor_reboot_config → module re-setup\n");
 }
 
 bool su3_device_cli_handle(const char *cmd, char *back, size_t back_len)
@@ -3153,5 +3271,5 @@ static void check_stack_space(void)
     TaskHandle_t xTaskHandle = xTaskGetCurrentTaskHandle();
     UBaseType_t remainingStack = uxTaskGetStackHighWaterMark(xTaskHandle);
 
-    printf("Remaining stack space: %u bytes\n", remainingStack);
+    APP_LOG_DEBUG("Remaining stack space: %u bytes\n", remainingStack);
 }

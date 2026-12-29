@@ -12,6 +12,10 @@
 
 static const char *TAG = "su3_frame";
 
+#ifndef APP_LOG_DEBUG
+#define APP_LOG_DEBUG(...) do { } while (0)
+#endif
+
 #define SU3_REASM_SLOTS  4
 
 typedef struct {

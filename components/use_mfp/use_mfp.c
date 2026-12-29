@@ -41,7 +41,7 @@ bool mfp_queue_push(const uint8_t *data, uint8_t len, uint8_t repeat)
 {
     if (xSemaphoreTake(mfp_queue_mutex, portMAX_DELAY) == pdTRUE) {
         if (count >= MFP_TX_QUEUE_MAX_ITEMS || len > MFP_TX_DATA_MAX_LEN) {
-            printf("[MFP_TX_QUEUE] Queue FULL! count=%d\n", count);
+            APP_LOG_DEBUG("[MFP_TX_QUEUE] Queue FULL! count=%d\n", count);
             xSemaphoreGive(mfp_queue_mutex);
             return false;
         }
@@ -92,6 +92,11 @@ void mfp_queue_pop_send(void)
         mfp_tx_request_t *req = &tx_queue[head];
         
         if (req->repeat > 0) {
+            APP_LOG_DEBUG("[MFP_TX] send to bed ctrl: len=%d repeat=%d data=", req->len, req->repeat);
+            for (uint8_t i = 0; i < req->len; i++) {
+                APP_LOG_DEBUG("%02X ", req->data[i]);
+            }
+            APP_LOG_DEBUG("\n");
             uart_mfp_send(req->data, req->len);
 
             req->repeat--;
@@ -109,19 +114,19 @@ void mfp_queue_pop_send(void)
 /*
 void mfp_queue_pop_send(void)
 {
-    printf("[%d] pop_send start, count=%d\n", xTaskGetTickCount(), count);
+    APP_LOG_DEBUG("[%d] pop_send start, count=%d\n", xTaskGetTickCount(), count);
     
     if (xSemaphoreTake(mfp_queue_mutex, portMAX_DELAY) == pdTRUE) {
-        printf("[%d] Got mutex\n", xTaskGetTickCount());
+        APP_LOG_DEBUG("[%d] Got mutex\n", xTaskGetTickCount());
         
         if (count == 0) {
-            printf("[%d] Queue empty!\n", xTaskGetTickCount());
+            APP_LOG_DEBUG("[%d] Queue empty!\n", xTaskGetTickCount());
             xSemaphoreGive(mfp_queue_mutex);
             return;
         }
         
         mfp_tx_request_t *req = &tx_queue[head];
-        printf("[%d] head=%d, repeat=%d, len=%d\n", 
+        APP_LOG_DEBUG("[%d] head=%d, repeat=%d, len=%d\n", 
                xTaskGetTickCount(), head, req->repeat, req->len);
         
         if (req->repeat > 0) {
@@ -131,11 +136,11 @@ void mfp_queue_pop_send(void)
             if (req->repeat == 0) {
                 head = (head + 1) % MFP_TX_QUEUE_MAX_ITEMS;
                 count--;
-                printf("[%d] Item done, new count=%d\n", xTaskGetTickCount(), count);
+                APP_LOG_DEBUG("[%d] Item done, new count=%d\n", xTaskGetTickCount(), count);
             }
         }
         xSemaphoreGive(mfp_queue_mutex);
-        printf("[%d] Mutex released\n", xTaskGetTickCount());
+        APP_LOG_DEBUG("[%d] Mutex released\n", xTaskGetTickCount());
     }
 }
 */
@@ -158,7 +163,7 @@ void prepare_mfp_NORMAL_KET(uint32_t keys,uint8_t repeat)
 	
     if (!mfp_queue_push(uartTxbuff, i, repeat))
     {
-        printf("MFP QUERE ERR! \r\n");
+        APP_LOG_DEBUG("MFP QUERE ERR! \r\n");
     }
 }	
 
@@ -183,6 +188,6 @@ void prepare_mfp_SOFT_START(uint32_t keys,uint8_t pwm, uint8_t tmr,uint8_t repea
 
     if (!mfp_queue_push(uartTxbuff, i, repeat))
     {
-        printf("MFP QUERE ERR! \r\n");
+        APP_LOG_DEBUG("MFP QUERE ERR! \r\n");
     }
 }

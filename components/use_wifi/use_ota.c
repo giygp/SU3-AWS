@@ -21,6 +21,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "use_ota.h"
+#include "use_wifi.h"
 #include "common.h"
 #include "mqtt_client.h"
 #include "app_control.h"
@@ -42,7 +43,7 @@ static void ota_mqtt_pause_for_download(void)
     if (client == NULL || s_mqtt_paused_for_ota) {
         return;
     }
-    ESP_LOGI(TAG, "OTA pause MQTT for HTTPS download");
+    APP_LOG_DEBUG(TAG, "OTA pause MQTT for HTTPS download");
     esp_mqtt_client_stop(client);
     set_mqtt_status(0);
     s_mqtt_paused_for_ota = true;
@@ -58,7 +59,7 @@ static void ota_mqtt_resume_after_download(void)
     if (!get_wifi_status()) {
         return;
     }
-    ESP_LOGI(TAG, "OTA resume MQTT after HTTPS download");
+    APP_LOG_DEBUG(TAG, "OTA resume MQTT after HTTPS download");
     {
         esp_err_t err = esp_mqtt_client_start(client);
         if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
@@ -94,9 +95,9 @@ static void ota_report_progress(const char *module, const char *step, const char
     snprintf(buf, sizeof(buf),
              "{\"id\":\"1\",\"aws_iot\":\"%s\",\"params\":{\"step\":\"%s\",\"desc\":\"%s\",\"module\":\"%s\"}}",
              device_info->aws_iot, step, (desc && desc[0]) ? desc : "", module);
-    ESP_LOGD(TAG, "ota progress module=%s step=%s", module, step);
+    APP_LOG_DEBUG(TAG, "ota progress module=%s step=%s", module, step);
     if (client != NULL && get_mqtt_status()) {
-        esp_mqtt_client_publish(client, ota_progress_publish_topic, buf,
+        mqtt_publish_checked(ota_progress_publish_topic, buf,
                                 (int)strlen(buf), 1, 0);
     }
 }
@@ -115,9 +116,9 @@ static void ota_report_inform(const char *module, const char *version)
     snprintf(buf, sizeof(buf),
              "{\"id\":\"1\",\"aws_iot\":\"%s\",\"params\":{\"version\":\"%s\",\"module\":\"%s\"}}",
              device_info->aws_iot, version, module);
-    ESP_LOGI(TAG, "ota inform module=%s ver=%s", module, version);
+    APP_LOG_DEBUG(TAG, "ota inform module=%s ver=%s", module, version);
     if (client != NULL && get_mqtt_status()) {
-        esp_mqtt_client_publish(client, ota_infor_publish_topic, buf,
+        mqtt_publish_checked(ota_infor_publish_topic, buf,
                                 (int)strlen(buf), 1, 0);
     }
 }
@@ -246,11 +247,11 @@ esp_err_t device_firmware_version_check(void)
     int run_code;
     int up_code;
 
-    ESP_LOGI(TAG, "Running version: %s\nupgrade version: %s\n", device_info->ota.running_version,
+    APP_LOG_DEBUG(TAG, "Running version: %s\nupgrade version: %s\n", device_info->ota.running_version,
              device_info->ota.upgrade_version);
     run_code = ota_version_code(device_info->ota.running_version);
     up_code = ota_version_code(device_info->ota.upgrade_version);
-    ESP_LOGI(TAG, "version code run=%d upgrade=%d", run_code, up_code);
+    APP_LOG_DEBUG(TAG, "version code run=%d upgrade=%d", run_code, up_code);
     if (run_code >= 0 && up_code >= 0 && run_code == up_code)
     {
         ESP_LOGW(TAG, "Current running version is the same as a new. We will not continue the update.");
@@ -263,8 +264,8 @@ void upgrade_nvs_infor(void)
     char ota_version[128] = {0};
     sprintf(ota_version,"{\"id\": \"1\",\"aws_iot\":\"%s\",\"params\": {\"version\": \"%s\",\"module\":\"default\"}}",
             device_info->aws_iot, device_info->ota.upgrade_version);
-    printf("%s\n",ota_version);
-    esp_mqtt_client_publish(client, ota_infor_publish_topic, (char *)ota_version, strlen((char *)ota_version), 1, 0);
+    APP_LOG_DEBUG("%s\n",ota_version);
+    mqtt_publish_checked(ota_infor_publish_topic, (char *)ota_version, strlen((char *)ota_version), 1, 0);
 
     nvs_handle ota_handlel;
     esp_err_t err;
@@ -301,9 +302,9 @@ void upgrade_nvs_infor(void)
 
 void advanced_ota_example_task(void *pvParameter)
 {
-    ESP_LOGI(TAG, "ESP board OTA start version=%s", device_info->ota.upgrade_version);
-    ESP_LOGI(TAG, "url: %s", device_info->ota.url);
-    ESP_LOGI(TAG, "OTA https verify=cert_pem (Amazon Root CA 1)");
+    APP_LOG_DEBUG(TAG, "ESP board OTA start version=%s", device_info->ota.upgrade_version);
+    APP_LOG_DEBUG(TAG, "url: %s", device_info->ota.url);
+    APP_LOG_DEBUG(TAG, "OTA https verify=cert_pem (Amazon Root CA 1)");
     log_heap_info("ota_before_https");
     ota_mqtt_pause_for_download();
     esp_err_t ota_finish_err = ESP_OK;
@@ -343,13 +344,13 @@ void advanced_ota_example_task(void *pvParameter)
 
     int ota_total = esp_https_ota_get_image_size(https_ota_handle);
     int ota_last_pct = -1;
-    ESP_LOGI(TAG, "ota download start, image size=%d bytes", ota_total);
+    APP_LOG_DEBUG(TAG, "ota download start, image size=%d bytes", ota_total);
     while (1)
     {
         err = esp_https_ota_perform(https_ota_handle);
         if (err != ESP_ERR_HTTPS_OTA_IN_PROGRESS)
         {
-            ESP_LOGI(TAG, "https_ota_perform end err=0x%x read=%d",
+            APP_LOG_DEBUG(TAG, "https_ota_perform end err=0x%x read=%d",
                      err, esp_https_ota_get_image_len_read(https_ota_handle));
             break;
         }
@@ -357,7 +358,7 @@ void advanced_ota_example_task(void *pvParameter)
             int ota_read = esp_https_ota_get_image_len_read(https_ota_handle);
             int ota_pct = ota_read * 100 / ota_total;
             if (ota_pct != ota_last_pct && (ota_pct % 10) == 0) {
-                ESP_LOGI(TAG, "ota progress %d%% (%d/%d)", ota_pct, ota_read, ota_total);
+                APP_LOG_DEBUG(TAG, "ota progress %d%% (%d/%d)", ota_pct, ota_read, ota_total);
                 ota_last_pct = ota_pct;
             }
         }
@@ -373,7 +374,7 @@ void advanced_ota_example_task(void *pvParameter)
         if ((err == ESP_OK) && (ota_finish_err == ESP_OK)) {
             /* 版本号以云端 OTA 下发的 upgrade_version 为准，写入 NVS（upgrade_nvs_infor） */
             upgrade_nvs_infor();
-            ESP_LOGI(TAG, "ESP_HTTPS_OTA upgrade successful. Rebooting ...");
+            APP_LOG_DEBUG(TAG, "ESP_HTTPS_OTA upgrade successful. Rebooting ...");
             vTaskDelay(1000 / portTICK_PERIOD_MS);
             esp_restart();
         }else {
@@ -400,7 +401,7 @@ ota_end:
     if ((err == ESP_OK) && (ota_finish_err == ESP_OK))
     {
         upgrade_nvs_infor();
-        ESP_LOGI(TAG, "ESP_HTTPS_OTA upgrade successful. Rebooting ...");
+        APP_LOG_DEBUG(TAG, "ESP_HTTPS_OTA upgrade successful. Rebooting ...");
         vTaskDelay(1000 / portTICK_PERIOD_MS);
         esp_restart();
     }
@@ -469,7 +470,7 @@ static esp_err_t ota_nvs_write_version(const char *version)
         device_info->ota.flag = 1;
     }
 
-    ESP_LOGI(TAG, "rollback nvs version=%s, otaFlag=1 (mqtt will report)", version);
+    APP_LOG_DEBUG(TAG, "rollback nvs version=%s, otaFlag=1 (mqtt will report)", version);
     return ESP_OK;
 }
 
@@ -484,10 +485,10 @@ void ota_log_boot_partition_info(void)
 
     if (running != NULL) {
         running_err = esp_ota_get_partition_description(running, &running_desc);
-        ESP_LOGI(TAG, "running partition: %s @ 0x%x size 0x%x",
+        APP_LOG_DEBUG(TAG, "running partition: %s @ 0x%x size 0x%x",
                  running->label, (unsigned)running->address, (unsigned)running->size);
         if (running_err == ESP_OK) {
-            ESP_LOGI(TAG, "running image ver: %s", running_desc.version);
+            APP_LOG_DEBUG(TAG, "running image ver: %s", running_desc.version);
         } else {
             ESP_LOGW(TAG, "running image desc read failed: %s", esp_err_to_name(running_err));
         }
@@ -498,13 +499,13 @@ void ota_log_boot_partition_info(void)
     if (boot != NULL) {
         boot_err = esp_ota_get_partition_description(boot, &boot_desc);
         if (running != NULL && boot->address == running->address) {
-            ESP_LOGI(TAG, "next boot partition: %s (same as running)", boot->label);
+            APP_LOG_DEBUG(TAG, "next boot partition: %s (same as running)", boot->label);
         } else {
-            ESP_LOGI(TAG, "next boot partition: %s @ 0x%x size 0x%x",
+            APP_LOG_DEBUG(TAG, "next boot partition: %s @ 0x%x size 0x%x",
                      boot->label, (unsigned)boot->address, (unsigned)boot->size);
         }
         if (boot_err == ESP_OK) {
-            ESP_LOGI(TAG, "next boot image ver: %s", boot_desc.version);
+            APP_LOG_DEBUG(TAG, "next boot image ver: %s", boot_desc.version);
         } else {
             ESP_LOGW(TAG, "next boot image desc read failed: %s", esp_err_to_name(boot_err));
         }
@@ -527,7 +528,7 @@ void ota_log_boot_partition_info(void)
                 continue;
             }
             if (ota_get_partition_version(slots[i], slot_ver, sizeof(slot_ver)) == ESP_OK) {
-                ESP_LOGI(TAG, "slot %s app_desc.version: %s", slots[i]->label, slot_ver);
+                APP_LOG_DEBUG(TAG, "slot %s app_desc.version: %s", slots[i]->label, slot_ver);
             } else {
                 ESP_LOGW(TAG, "slot %s: empty or invalid image", slots[i]->label);
             }
@@ -633,7 +634,7 @@ static esp_err_t sensor_fw_http_download(const char *url, uint8_t **out_buf, siz
 {
     esp_http_client_config_t cfg;
     ota_fill_https_cfg(&cfg, url);
-    ESP_LOGI(TAG, "sensor fw https verify=cert_pem (Amazon Root CA 1)");
+    APP_LOG_DEBUG(TAG, "sensor fw https verify=cert_pem (Amazon Root CA 1)");
     esp_http_client_handle_t client_http;
     int content_len;
     int status;
@@ -657,7 +658,7 @@ static esp_err_t sensor_fw_http_download(const char *url, uint8_t **out_buf, siz
     }
     content_len = esp_http_client_fetch_headers(client_http);
     status = esp_http_client_get_status_code(client_http);
-    printf("ota: sensor fw HTTP status=%d len=%d\n", status, content_len);
+    APP_LOG_DEBUG("ota: sensor fw HTTP status=%d len=%d\n", status, content_len);
     if (status != 200 || content_len <= 0 || (size_t)content_len > SENSOR_FW_MAX_BYTES) {
         ESP_LOGE(TAG, "sensor fw bad response status=%d len=%d", status, content_len);
         esp_http_client_close(client_http);
@@ -695,7 +696,7 @@ static esp_err_t sensor_fw_http_download(const char *url, uint8_t **out_buf, siz
             pct = (int)(((int64_t)total * 100) / content_len);
             if (pct >= last_pct + 25 || total >= content_len) {
                 last_pct = pct;
-                printf("ota: download %d%%\n", pct);
+                APP_LOG_DEBUG("ota: download %d%%\n", pct);
             }
         }
     }
@@ -745,7 +746,7 @@ static void sensor_ota_download_task(void *pv)
     cur_ver = su3_get_sensor_fw_version();
     run_code = sensor_fw_version_code(cur_ver);
     up_code = sensor_fw_version_code(device_info->ota.upgrade_version);
-    printf("ota: sensor OTA %s -> %s\n",
+    APP_LOG_DEBUG("ota: sensor OTA %s -> %s\n",
            (cur_ver && cur_ver[0]) ? cur_ver : "?",
            device_info->ota.upgrade_version);
 
@@ -776,7 +777,7 @@ static void sensor_ota_download_task(void *pv)
     strncpy(s_sensor_fw.version, device_info->ota.upgrade_version,
             sizeof(s_sensor_fw.version) - 1U);
     s_sensor_fw.version[sizeof(s_sensor_fw.version) - 1U] = '\0';
-    printf("ota: sensor fw downloaded len=%u\n", (unsigned)len);
+    APP_LOG_DEBUG("ota: sensor fw downloaded len=%u\n", (unsigned)len);
     for (wait_i = 0; wait_i < 20; wait_i++) {
         if (get_mqtt_status()) {
             break;
@@ -809,7 +810,7 @@ static void sensor_ota_download_task(void *pv)
         err = su3_cli_exec(su3_side_to_addr(SU3_SIDE_LEFT), "version",
                            rsp, sizeof(rsp), 2000);
         if (err == ESP_OK && rsp[0] != '\0' && strncmp(rsp, "ok", 2) != 0) {
-            printf("ota: sensor OTA ok ver=%s\n", rsp);
+            APP_LOG_DEBUG("ota: sensor OTA ok ver=%s\n", rsp);
             su3_sensor_ver_save(rsp);
         } else {
             ESP_LOGW(TAG, "sensor OTA ok, version confirm fail");
@@ -916,7 +917,7 @@ esp_err_t ota_rollback_to_partition(int slot, ota_rollback_result_t *result,
 
     ota_nvs_write_version(target_ver);
 
-    ESP_LOGI(TAG, "rollback %s(%s) -> %s(%s)",
+    APP_LOG_DEBUG(TAG, "rollback %s(%s) -> %s(%s)",
              running != NULL ? running->label : "?",
              running_ver[0] ? running_ver : "?",
              target->label, target_ver);
@@ -947,7 +948,7 @@ void ota_launcher_init(void)
         return;
     }
     s_ota_launcher_ready = true;
-    ESP_LOGI(TAG, "ota launcher ready");
+    APP_LOG_DEBUG(TAG, "ota launcher ready");
 }
 
 void ota_launcher_kick(bool is_sensor)

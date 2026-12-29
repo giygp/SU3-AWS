@@ -11,6 +11,10 @@
 
 static const char *TAG = "su3_proto";
 
+#ifndef APP_LOG_DEBUG
+#define APP_LOG_DEBUG(...) do { } while (0)
+#endif
+
 esp_err_t su3_proto_encode_cli(const char *device_id, int32_t timestamp,
                                const char *command,
                                uint8_t *out, size_t out_cap, size_t *out_len)

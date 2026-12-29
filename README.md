@@ -31,10 +31,50 @@
 
 ### Endpoint 地址配置
 
-默认值编译于 `common.h` 的 `AWS_IOT_ENDPOINT_DEFAULT`，运行时存 NVS（`config_cfg` 命名空间 key `aws_url`），与 WiFi 账号同生命周期：
+默认值编译于 `common.h` 的 `MY_AWS_URL`，运行时存 NVS（`config_cfg` 命名空间 key `aws_url`），与 WiFi 账号同生命周期：
 
-- App 配网时可下发 `aws_url` 字段（`app_control.c` BLE 命令解析），与 ssid/passwd 一起持久化；
+- App 配网时可下发 `aws_url` 字段（`app_control.c` BLE 命令解析）。与 ssid 同发时随配网统一持久化；单独下发时 WiFi 不断链，仅单独写 NVS 并用新地址重建 MQTT；
+- `aws_url` 支持三种格式：纯域名（自动补 `mqtts://` 前缀和默认端口 8883）、`host:port`（自动补 `mqtts://` 前缀）、完整 `mqtts://`/`mqtt://` URI（原样使用）；
 - 未配置时回落到默认 endpoint。
+
+### 配网协议（BLE type=3，字段全部可选）
+
+```json
+{"id":"<设备id>","type":3,"cmd":{"ssid":"...","passwd":"...","aws_url":"...","aws_iot":"..."}}
+```
+
+| 下发组合 | 行为 |
+|----------|------|
+| `ssid`+`passwd`（可带 `aws_url`/`aws_iot`） | 完整配网：停 MQTT → 断 WiFi → 换凭据重连；连上后与上次保存值不同才写 NVS |
+| 只发 `ssid` 不发 `passwd` | 整条拒绝（先于任何状态修改校验），现有配置不变 |
+| 只发 `aws_url` | WiFi 不断链；单独写 NVS(`config_cfg/aws_url`) 并用新地址重建 MQTT；未联网时等网络就绪后生效 |
+| 只发 `aws_iot` | 仅更新内存并单独写 NVS(`config_cfg/aws_iot`)，零网络动作；断电重启后仍保留 |
+| 4 个字段全无 | 无效配网请求，丢弃 |
+
+`aws_iot` 为业务标志位（如 `"PS"`，char[16]），开机从 NVS 读回，flash 无值则为空串。
+所有 MQTT 上行 JSON 统一携带 `"aws_iot":"<值>"` 字段（位于 ts/type 之后、业务数据之前）。
+
+> BLE 下行按字符串分片重组：静态 1024 字节缓冲区累加，分片间隔超 3s 丢弃旧帧，
+> 括号配平（含字符串/转义识别）判定整帧完整后才进入 cJSON 解析，
+> 解决 iOS 小 MTU 把一条 JSON 拆多次 write 导致解析失败的问题。
+
+### MQTT 任务栈说明
+
+`task_stack=12KB`（上游 IDF v4.4 默认仅 6KB）、`task_prio=11`（高于 su3_rx 的 10）、
+`buffer_size=4096`、`keepalive=300`。事件回调在 `mqtt_task` 栈上执行且内部有
+`temp[2048]`，实测 HWM≈8.6KB，12KB 留约 3.4KB 裕量；同时较 20KB 释放 8KB 内部
+DRAM，保证配网 MQTT stop/start 堆抖动后数据上报任务栈仍能创建。
+`MQTT_EVENT_CONNECTED/DATA` 会打印 `mqtt_task stack HWM=...`，
+长期运行若低于 ~2KB 需回调 `task_stack`。
+- 未配置时回落到默认 endpoint。
+
+### MQTT 连接诊断（BLE）
+
+- 配网过程中 MQTT 失败：BLE `type:3` 的 `state:"mqttFail"` 会附带
+  `err`（可读原因）、`errType`（分类）、`errCode`（原始码）、`retry`。
+- 设备运行期间随时查询：App 下发 `{"id":"<id>","type":19,"cmd":"mqttDiag"}`，
+  返回 SNTP/启动/连接状态、RSSI/IP、最近一次错误。
+- 完整错误码对照与排查步骤见 [`docs/MQTT连接失败排查.md`](docs/MQTT连接失败排查.md)。
 
 ### 设备 ID
 

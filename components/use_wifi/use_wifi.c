@@ -15,7 +15,13 @@
 #include "esp_sntp.h"
 #include "freertos/event_groups.h"
 #include "esp_wifi.h"
+#include "esp_netif.h"
+#include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_log.h"
+#include "esp_tls.h"
+#include "mbedtls/error.h"
+#include "mbedtls/x509.h"
 #include "common.h"
 #include "nvs_flash.h"
 #include "esp_smartconfig.h"
@@ -46,6 +52,13 @@
 #define MAXIMUM_RETRY_WIFI (5)
 #define MAXIMUM_RETRY_SNTP (60)
 
+/* ==================== MQTT 调试日志开关 ==================== */
+/* 1=开启 MQTT 连接/发布失败诊断日志（现场排查网络差/DNS/证书/errno）
+ * 0=关闭（量产），只保留原有基础日志 */
+#ifndef MQTT_DEBUG_LOG
+#define MQTT_DEBUG_LOG 1
+#endif
+
 /* AWS IoT Core MQTT: mutual TLS (x.509) on port 8883.
  * Server CA / device certificate / device private key are read at connect time
  * from the dedicated "nvs_certs" NVS partition (keys written by factory bin):
@@ -70,6 +83,7 @@ static char s_mqtt_uri[160];
 char mc_cli_data_subscribe_topic[64] = {0};
 char mc_cli_data_publish_topic[64] = {0};
 static const char *TAG = "wifi station";
+static const char *FLASH_LOG_TAG = "flash";
 
 /* AWS x.509 material loaded from the "nvs_certs" partition */
 static char s_aws_server_cert[AWS_CERT_BUF_SIZE];
@@ -126,7 +140,20 @@ int s_retry_num = 0;
 static int s_mqtt_retry_num = 0;
 static uint8_t s_sntp_started = 0;
 static uint8_t s_mqtt_started_after_sntp = 0;
+static bool s_sntp_synced = false;
 static int s_mqtt_sub_cli_msg_id = -1;
+
+/* 最近一次 WiFi 断开原因（WIFI_REASON_xxx），用于区分「WiFi 掉了」和「MQTT 链路失败」 */
+static int s_last_wifi_disconnect_reason = -1;
+/* 最近一次 MQTT_EVENT_ERROR 的错误快照：DISCONNECTED 事件本身不带原因，
+ * 用它把具体失败原因（DNS/超时/TLS/证书/errno）补充到断连日志和 BLE 诊断里 */
+static esp_mqtt_error_codes_t s_last_mqtt_error;
+static bool s_mqtt_error_valid = false;
+/* 自上一次 DISCONNECTED 以来是否出现过 ERROR（避免下次无 ERROR 的断连误报旧错误） */
+static bool s_mqtt_error_pending = false;
+static int32_t s_last_mqtt_error_uptime_s = 0;
+/* 诊断快照读写保护（mqtt_task 写 / BLE 任务读） */
+static portMUX_TYPE s_mqtt_diag_mux = portMUX_INITIALIZER_UNLOCKED;
 static EventGroupHandle_t s_wifi_event_group;
 extern device_info_t *device_info;
 char *mqtt_json_send;
@@ -135,6 +162,17 @@ cJSON *pJsonRoot;
 cJSON *pCmdAdress;
 esp_mqtt_client_handle_t client;
 uint8_t wifi_link_event_id;
+
+/* 当前 MQTT 客户端是否不是用「现在生效的 aws_url」创建的。
+ * 完整配网（带 ssid）只重启 WiFi、不重建客户端，若不下发这一步，
+ * 蓝牙新下发的 aws_url 要到下次重启才生效，排查时会被误导。 */
+static bool mqtt_client_url_stale(void)
+{
+    const char *want = (device_info != NULL && device_info->aws_url[0] != '\0')
+                           ? device_info->aws_url
+                           : MY_AWS_URL;
+    return (client == NULL) || (strcmp(mqtt_connect_aws_url, want) != 0);
+}
 
 wifi_config_t wifi_config = {
     .sta = {
@@ -153,6 +191,7 @@ static void on_sntp_synced(struct timeval *tv)
     time_t now_ts;
 
     (void)tv;
+    s_sntp_synced = true;
     if (device_info != NULL) {
         device_info->utc.flag = true;
         /* 与 utc_get_task 解耦：SNTP 一成功就写入 TS，避免上报窗口读到 0 */
@@ -191,7 +230,7 @@ static void start_sntp_once(void)
     setenv("TZ", "CST-8", 1);
     tzset();
     sntp_init();
-    ESP_LOGI(TAG, "SNTP started on GOT_IP (IP direct)");
+    APP_LOG_DEBUG(TAG, "SNTP started on GOT_IP (IP direct)");
 }
 
 /* 解析 OTA upgrade 下行并启动 HTTPS 下载（兼容 data / params 字段） */
@@ -250,12 +289,12 @@ static void mqtt_handle_ota_upgrade_payload(const char *payload)
 
     is_sensor = ota_upgrade_is_sensor_fw(device_info->ota.upgrade_version);
     /* 不打印 running→target，避免把 ESP 版本和传感器包写成一次升级 */
-    ESP_LOGI(TAG, "OTA recv module=%s version=%s type=%s",
+    APP_LOG_DEBUG(TAG, "OTA recv module=%s version=%s type=%s",
              module, device_info->ota.upgrade_version,
              is_sensor ? "sensor" : "esp");
-    ESP_LOGI(TAG, "OTA download url: %s", device_info->ota.url);
+    APP_LOG_DEBUG(TAG, "OTA download url: %s", device_info->ota.url);
     if (strncmp(device_info->ota.url, "https://", 8) == 0) {
-        ESP_LOGI(TAG, "OTA download transport=HTTPS (TLS)");
+        APP_LOG_DEBUG(TAG, "OTA download transport=HTTPS (TLS)");
     } else if (strncmp(device_info->ota.url, "http://", 7) == 0) {
         ESP_LOGW(TAG, "OTA download transport=HTTP (no TLS)");
     } else {
@@ -285,9 +324,10 @@ static void event_handler(void *arg, esp_event_base_t event_base,
     //wifi断开
     else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED)
     {
-        ESP_LOGW(TAG, "WiFi disconnected, reason: %d", ((wifi_event_sta_disconnected_t *)event_data)->reason);
-        ESP_LOGI(TAG, "Connecting to SSID: %s", (const char *)wifi_config.sta.ssid);
-        ESP_LOGI(TAG, "With Password: %s", (const char *)wifi_config.sta.password);
+        s_last_wifi_disconnect_reason = ((wifi_event_sta_disconnected_t *)event_data)->reason;
+        ESP_LOGW(TAG, "WiFi disconnected, reason: %d", s_last_wifi_disconnect_reason);
+        APP_LOG_DEBUG(TAG, "Connecting to SSID: %s", (const char *)wifi_config.sta.ssid);
+        APP_LOG_DEBUG(TAG, "With Password: %s", (const char *)wifi_config.sta.password);
 
         esp_wifi_connect();
         set_wifi_status(WIFI_STATUS_RECONNECTING);
@@ -295,7 +335,7 @@ static void event_handler(void *arg, esp_event_base_t event_base,
             ESP_LOGE(TAG, "WiFi reconnect timeout, rebooting...");
             esp_restart();
         }
-        ESP_LOGI(TAG, "retry to connect to the AP,num %d",s_retry_num);
+        APP_LOG_DEBUG(TAG, "retry to connect to the AP,num %d",s_retry_num);
     }
 
     // 新增：丢失 IP 地址，IP 地址重置为 0 则断开
@@ -308,18 +348,38 @@ static void event_handler(void *arg, esp_event_base_t event_base,
     else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP)
     {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
-        ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
+        APP_LOG_DEBUG(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
         s_retry_num = 0;
-        ESP_LOGI(TAG, "connected");
+        APP_LOG_DEBUG(TAG, "connected");
         set_wifi_status(WIFI_STATUS_CONNECTED);
         start_sntp_once();
         /* 仅 HTTPS 下载 pause MQTT 时禁止 start；串口刷写阶段应允许重连 */
         if (client != NULL && !ota_mqtt_is_paused()) {
-            esp_err_t merr = esp_mqtt_client_start(client);
-            if (merr != ESP_OK && merr != ESP_ERR_INVALID_STATE) {
-                ESP_LOGW(TAG, "esp_mqtt_client_start on GOT_IP: %s", esp_err_to_name(merr));
+            if (mqtt_client_url_stale()) {
+                /* 配网改了 aws_url：销毁旧客户端，按新地址重建并启动 */
+                ESP_LOGW(TAG, "aws_url changed on provisioning, rebuild MQTT client");
+                use_wifi_mqtt_init_and_start_after_time_sync();
+            } else {
+                esp_err_t merr = esp_mqtt_client_start(client);
+                /* ESP_FAIL 表示客户端已启动（库内部会打 "Client has started"），属于正常情况。
+                 * 其余非 OK 都打出来：配网时 app_control 刚调过 esp_mqtt_client_stop()，
+                 * 客户端可能仍处于「正在停止」状态，start 会返回 INVALID_STATE，
+                 * 此时若静默忽略，客户端停完后就不会再被拉起（表现为配网后 MQTT 无任何日志） */
+                if (merr != ESP_OK && merr != ESP_FAIL) {
+                    ESP_LOGW(TAG, "esp_mqtt_client_start on GOT_IP: %s",
+                             esp_err_to_name(merr));
+                }
             }
         }
+        else if (ota_mqtt_is_paused()) {
+            ESP_LOGW(TAG, "MQTT paused by OTA download, skip start on GOT_IP");
+        }
+        else if (client == NULL && s_mqtt_started_after_sntp) {
+            /* 客户端曾创建过但当前为空（创建失败等）：按现在的 aws_url 补建并启动 */
+            ESP_LOGW(TAG, "MQTT client is NULL on GOT_IP, rebuild with current aws_url");
+            use_wifi_mqtt_init_and_start_after_time_sync();
+        }
+#if 0 // ===== 旧逻辑：GOT_IP 时按 changed 落盘 ssid/passwd/aws_url，已改为 MQTT 连上后统一落盘 =====
         bool ssid_changed = strcmp((char *)last_saved_ssid,
                                    (char *)device_info->wifi.one_key_config.ssid) != 0;
         bool passwd_changed = strcmp((char *)last_saved_passwd,
@@ -332,7 +392,7 @@ static void event_handler(void *arg, esp_event_base_t event_base,
             BaseType_t xStatus = xQueueSend(device_info->wifi.one_key_config.xQueue, &wifi_link_event_id, 0);
             if (xStatus != pdPASS)
             {
-                printf("Could not send to the queue.\r\n");
+                APP_LOG_DEBUG("Could not send to the queue.\r\n");
             }
 
             /* 仅当 ssid/passwd/aws_url 任一与上次保存值不同才写 NVS，
@@ -349,12 +409,430 @@ static void event_handler(void *arg, esp_event_base_t event_base,
                 strncpy(last_saved_ssid, (char *)device_info->wifi.one_key_config.ssid, sizeof(last_saved_ssid));
                 strncpy(last_saved_passwd, (char *)device_info->wifi.one_key_config.passwd, sizeof(last_saved_passwd));
                 strncpy(last_saved_aws_url, device_info->aws_url, sizeof(last_saved_aws_url));
-                printf("last_saved_ssid = %s\r\n",last_saved_ssid);
+                APP_LOG_DEBUG("last_saved_ssid = %s\r\n",last_saved_ssid);
+                ESP_LOGI(FLASH_LOG_TAG, "wifi/aws_url saved to NVS: ssid=%s aws_url=%s",
+                         device_info->wifi.one_key_config.ssid,
+                         device_info->aws_url);
             } else {
-                ESP_LOGI(TAG, "wifi creds unchanged, skip NVS write");
+                APP_LOG_DEBUG(TAG, "wifi creds unchanged, skip NVS write");
+            }
+#endif
+
+        /* 新逻辑：配网中 → 仅通知 App wifiOk；Flash 写入延后到 MQTT 连接成功
+         * （MQTT_EVENT_CONNECTED → config_save_provision()），WiFi 通了但 MQTT 没通不落盘 */
+        if (get_one_key_config_wifi_status())
+        {
+            wifi_link_event_id = wifi_ok;
+            BaseType_t xStatus = xQueueSend(device_info->wifi.one_key_config.xQueue, &wifi_link_event_id, 0);
+            if (xStatus != pdPASS)
+            {
+                APP_LOG_DEBUG("Could not send to the queue.\r\n");
             }
         }
     }
+}
+
+/* ==================== MQTT 失败原因日志 ==================== */
+
+#if MQTT_DEBUG_LOG
+static const char *mqtt_error_type_str(esp_mqtt_error_type_t type)
+{
+    switch (type) {
+    case MQTT_ERROR_TYPE_NONE:
+        return "NONE";
+    case MQTT_ERROR_TYPE_TCP_TRANSPORT:
+        return "TCP_TRANSPORT (TCP/TLS)";
+    case MQTT_ERROR_TYPE_CONNECTION_REFUSED:
+        return "CONNECTION_REFUSED (broker)";
+    default:
+        return "UNKNOWN";
+    }
+}
+
+static const char *mqtt_connect_rc_str(esp_mqtt_connect_return_code_t rc)
+{
+    switch (rc) {
+    case MQTT_CONNECTION_ACCEPTED:
+        return "accepted";
+    case MQTT_CONNECTION_REFUSE_PROTOCOL:
+        return "refused: wrong protocol version";
+    case MQTT_CONNECTION_REFUSE_ID_REJECTED:
+        return "refused: client id rejected";
+    case MQTT_CONNECTION_REFUSE_SERVER_UNAVAILABLE:
+        return "refused: server unavailable";
+    case MQTT_CONNECTION_REFUSE_BAD_USERNAME:
+        return "refused: bad username/password";
+    case MQTT_CONNECTION_REFUSE_NOT_AUTHORIZED:
+        return "refused: not authorized";
+    default:
+        return "unknown";
+    }
+}
+
+/* 把 mbedTLS 的证书校验 flags 翻译成可读文本（值定义见 mbedtls/x509.h） */
+static void mqtt_cert_flags_str(int flags, char *buf, size_t buf_len)
+{
+    size_t off = 0;
+
+    if (buf == NULL || buf_len == 0) {
+        return;
+    }
+    buf[0] = '\0';
+
+#define MQTT_ADD_CERT_FLAG(bit, text)                                   \
+    do {                                                                \
+        if ((flags & (bit)) != 0) {                                     \
+            size_t n = (size_t)snprintf(buf + off, buf_len - off,       \
+                                        "%s%s", off ? " | " : "", (text)); \
+            if (n >= buf_len - off) {                                   \
+                break;                                                  \
+            }                                                           \
+            off += n;                                                   \
+        }                                                               \
+    } while (0)
+
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCERT_EXPIRED,       "cert expired");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCERT_REVOKED,       "cert revoked");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCERT_CN_MISMATCH,   "cert CN mismatch");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCERT_NOT_TRUSTED,   "cert not trusted");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCRL_NOT_TRUSTED,    "CRL not trusted");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCRL_EXPIRED,        "CRL expired");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCERT_MISSING,       "cert missing");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCERT_SKIP_VERIFY,   "cert verify skipped");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCERT_OTHER,         "cert other error");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCERT_FUTURE,        "cert not yet valid");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCRL_FUTURE,         "CRL not yet valid");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCERT_KEY_USAGE,     "key usage mismatch");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCERT_EXT_KEY_USAGE, "ext key usage mismatch");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCERT_NS_CERT_TYPE,  "nsCertType mismatch");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCERT_BAD_MD,        "cert bad hash alg");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCERT_BAD_PK,        "cert bad PK alg");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCERT_BAD_KEY,       "cert bad key");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCRL_BAD_MD,         "CRL bad hash alg");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCRL_BAD_PK,         "CRL bad PK alg");
+    MQTT_ADD_CERT_FLAG(MBEDTLS_X509_BADCRL_BAD_KEY,        "CRL bad key");
+#undef MQTT_ADD_CERT_FLAG
+
+    if (off == 0 && flags != 0) {
+        snprintf(buf, buf_len, "unknown flags 0x%08x", (unsigned)flags);
+    }
+}
+
+/* 打印 MQTT_EVENT_ERROR 携带的全部错误信息 */
+static void mqtt_log_error_detail(const esp_mqtt_error_codes_t *err)
+{
+    char text[192];
+
+    if (err == NULL) {
+        ESP_LOGE(TAG, "MQTT error: error_handle is NULL");
+        return;
+    }
+
+    ESP_LOGE(TAG, "MQTT error: type=%s", mqtt_error_type_str(err->error_type));
+    if (err->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
+        ESP_LOGE(TAG, "  broker refused connection: rc=%d (%s)",
+                 (int)err->connect_return_code,
+                 mqtt_connect_rc_str(err->connect_return_code));
+    }
+
+    if (err->esp_tls_last_esp_err != 0) {
+        ESP_LOGE(TAG, "  esp-tls error: 0x%08x (%s)",
+                 (unsigned)err->esp_tls_last_esp_err,
+                 esp_err_to_name(err->esp_tls_last_esp_err));
+    }
+    if (err->esp_tls_stack_err != 0) {
+        text[0] = '\0';
+#if defined(MBEDTLS_ERROR_C)
+        mbedtls_strerror(err->esp_tls_stack_err, text, sizeof(text));
+#endif
+        ESP_LOGE(TAG, "  tls stack error: 0x%08x (%s)",
+                 (unsigned)err->esp_tls_stack_err,
+                 text[0] ? text : "unknown");
+    }
+    if (err->esp_tls_cert_verify_flags != 0) {
+        mqtt_cert_flags_str(err->esp_tls_cert_verify_flags, text, sizeof(text));
+        ESP_LOGE(TAG, "  cert verify flags: 0x%08x [%s]",
+                 (unsigned)err->esp_tls_cert_verify_flags, text);
+    }
+    if (err->esp_transport_sock_errno != 0) {
+        ESP_LOGE(TAG, "  socket errno: %d (%s)",
+                 err->esp_transport_sock_errno,
+                 strerror(err->esp_transport_sock_errno));
+    }
+}
+
+/* 打印断连时的网络现场，便于区分「WiFi 掉了」和「WiFi 正常但 MQTT 链路失败」 */
+static void log_mqtt_net_context(const char *when)
+{
+    wifi_ap_record_t ap_info;
+    /* v4.4.x 没有 esp_netif_get_default_netif()，默认 STA netif 的 ifkey 固定为 WIFI_STA_DEF */
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_ip_info_t ip_info;
+    esp_err_t err;
+
+    err = esp_wifi_sta_get_ap_info(&ap_info);
+    if (err == ESP_OK) {
+        ESP_LOGW(TAG, "%s: WiFi connected ssid=%s rssi=%d dBm ch=%u",
+                 when, (const char *)ap_info.ssid, ap_info.rssi,
+                 (unsigned)ap_info.primary);
+    } else {
+        ESP_LOGW(TAG, "%s: WiFi not connected (%s), wifi_retry=%d",
+                 when, esp_err_to_name(err), s_retry_num);
+    }
+
+    if (netif != NULL && esp_netif_get_ip_info(netif, &ip_info) == ESP_OK) {
+        ESP_LOGW(TAG, "%s: ip=" IPSTR " mask=" IPSTR " gw=" IPSTR,
+                 when, IP2STR(&ip_info.ip), IP2STR(&ip_info.netmask),
+                 IP2STR(&ip_info.gw));
+    } else {
+        ESP_LOGW(TAG, "%s: no valid IP", when);
+    }
+
+    ESP_LOGW(TAG, "%s: mqtt_status=%u wifi_status=%u heap_free=%u uptime=%us",
+             when, (unsigned)get_mqtt_status(), (unsigned)get_wifi_status(),
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)(esp_timer_get_time() / 1000000ULL));
+}
+#endif /* MQTT_DEBUG_LOG */
+
+/* ==================== MQTT 诊断快照（BLE/App 查询） ==================== */
+
+static const char *mqtt_diag_rc_str(int rc)
+{
+    switch (rc) {
+    case MQTT_CONNECTION_ACCEPTED:
+        return "accepted";
+    case MQTT_CONNECTION_REFUSE_PROTOCOL:
+        return "wrong protocol";
+    case MQTT_CONNECTION_REFUSE_ID_REJECTED:
+        return "client id rejected";
+    case MQTT_CONNECTION_REFUSE_SERVER_UNAVAILABLE:
+        return "server unavailable";
+    case MQTT_CONNECTION_REFUSE_BAD_USERNAME:
+        return "bad username/password";
+    case MQTT_CONNECTION_REFUSE_NOT_AUTHORIZED:
+        return "not authorized";
+    default:
+        return "unknown";
+    }
+}
+
+/* 证书校验 flags → 最短可读文本（按最常见原因优先） */
+static const char *mqtt_diag_cert_str(int flags)
+{
+    if (flags & MBEDTLS_X509_BADCERT_NOT_TRUSTED) return "cert not trusted";
+    if (flags & MBEDTLS_X509_BADCERT_EXPIRED)     return "cert expired";
+    if (flags & MBEDTLS_X509_BADCERT_FUTURE)      return "cert not yet valid";
+    if (flags & MBEDTLS_X509_BADCERT_CN_MISMATCH) return "cert CN mismatch";
+    if (flags & MBEDTLS_X509_BADCERT_MISSING)     return "cert missing";
+    if (flags & MBEDTLS_X509_BADCERT_REVOKED)     return "cert revoked";
+    if (flags & MBEDTLS_X509_BADCRL_NOT_TRUSTED)  return "CRL not trusted";
+    if (flags & MBEDTLS_X509_BADCRL_EXPIRED)      return "CRL expired";
+    return "cert verify failed";
+}
+
+const char *use_wifi_mqtt_diag_type(const mqtt_diag_t *d)
+{
+    if (d == NULL) {
+        return "UNKNOWN";
+    }
+    if (d->valid) {
+        if (d->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
+            return (d->connect_rc == MQTT_CONNECTION_REFUSE_BAD_USERNAME ||
+                    d->connect_rc == MQTT_CONNECTION_REFUSE_NOT_AUTHORIZED)
+                       ? "AUTH" : "REFUSED";
+        }
+        if (d->cert_flags != 0) {
+            return "CERT";
+        }
+        if (d->esp_tls_err == ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME) {
+            return "DNS";
+        }
+        if (d->esp_tls_err == ESP_ERR_ESP_TLS_CONNECTION_TIMEOUT) {
+            return "TIMEOUT";
+        }
+        if (d->esp_tls_err == ESP_ERR_ESP_TLS_FAILED_CONNECT_TO_HOST ||
+            d->esp_tls_err == ESP_ERR_ESP_TLS_CANNOT_CREATE_SOCKET) {
+            return "TCP";
+        }
+        if (d->esp_tls_err == ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED ||
+            d->esp_tls_err == ESP_ERR_MBEDTLS_SSL_SETUP_FAILED) {
+            return "TLS";
+        }
+        if (d->esp_tls_err == ESP_ERR_MBEDTLS_X509_CRT_PARSE_FAILED ||
+            d->esp_tls_err == ESP_ERR_MBEDTLS_PK_PARSE_KEY_FAILED ||
+            d->esp_tls_err == ESP_ERR_MBEDTLS_SSL_CONF_OWN_CERT_FAILED ||
+            d->esp_tls_err == ESP_ERR_MBEDTLS_CERT_PARTLY_OK) {
+            return "CERT";
+        }
+        if (d->tls_stack_err != 0) {
+            return "TLS";
+        }
+        if (d->sock_errno != 0) {
+            return "TCP";
+        }
+        return "MQTT";
+    }
+    if (!d->sntp_synced) {
+        return "SNTP";
+    }
+    if (!d->started) {
+        return "INIT";
+    }
+    if (d->wifi_status != WIFI_STATUS_CONNECTED) {
+        return "WIFI";
+    }
+    return "MQTT";
+}
+
+const char *use_wifi_mqtt_diag_brief(const mqtt_diag_t *d, char *buf, size_t len)
+{
+    if (buf == NULL || len == 0) {
+        return "";
+    }
+    buf[0] = '\0';
+    if (d == NULL) {
+        snprintf(buf, len, "no diag");
+        return buf;
+    }
+
+    if (d->valid) {
+        if (d->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
+            snprintf(buf, len, "broker refused rc=%d (%s)", d->connect_rc,
+                     mqtt_diag_rc_str(d->connect_rc));
+        } else if (d->cert_flags != 0) {
+            snprintf(buf, len, "%s (flags=0x%x)",
+                     mqtt_diag_cert_str(d->cert_flags), (unsigned)d->cert_flags);
+        } else if (d->esp_tls_err == ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME) {
+            snprintf(buf, len, "DNS lookup failed");
+        } else if (d->esp_tls_err == ESP_ERR_ESP_TLS_CONNECTION_TIMEOUT) {
+            snprintf(buf, len, "TCP connect timeout");
+        } else if (d->esp_tls_err == ESP_ERR_ESP_TLS_FAILED_CONNECT_TO_HOST) {
+            snprintf(buf, len, "TCP connect failed (errno=%d %s)",
+                     d->sock_errno,
+                     (d->sock_errno != 0) ? strerror(d->sock_errno) : "");
+        } else if (d->esp_tls_err == ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED ||
+                   d->esp_tls_err == ESP_ERR_MBEDTLS_SSL_SETUP_FAILED) {
+            snprintf(buf, len, "TLS handshake failed (mbedtls=0x%04x)",
+                     (unsigned)(d->tls_stack_err & 0xffff));
+        } else if (d->esp_tls_err == ESP_ERR_MBEDTLS_X509_CRT_PARSE_FAILED ||
+                   d->esp_tls_err == ESP_ERR_MBEDTLS_PK_PARSE_KEY_FAILED ||
+                   d->esp_tls_err == ESP_ERR_MBEDTLS_SSL_CONF_OWN_CERT_FAILED) {
+            snprintf(buf, len, "device cert/key invalid");
+        } else if (d->esp_tls_err != 0) {
+            snprintf(buf, len, "TLS error esp=0x%04x tls=0x%04x",
+                     (unsigned)(d->esp_tls_err & 0xffff),
+                     (unsigned)(d->tls_stack_err & 0xffff));
+        } else if (d->tls_stack_err != 0) {
+            snprintf(buf, len, "TLS stack error (mbedtls=0x%04x)",
+                     (unsigned)(d->tls_stack_err & 0xffff));
+        } else if (d->sock_errno != 0) {
+            snprintf(buf, len, "socket errno=%d (%s)", d->sock_errno,
+                     strerror(d->sock_errno));
+        } else {
+            snprintf(buf, len, "transport error");
+        }
+    } else if (!d->sntp_synced) {
+        snprintf(buf, len, "MQTT not started: SNTP not synced");
+    } else if (!d->started) {
+        snprintf(buf, len, "MQTT not started: init failed");
+    } else if (d->wifi_status != WIFI_STATUS_CONNECTED) {
+        snprintf(buf, len, "WiFi lost, reason=%d", d->wifi_reason);
+    } else if (!d->connected) {
+        snprintf(buf, len, "disconnected (peer closed/keepalive)");
+    } else {
+        snprintf(buf, len, "connected");
+    }
+    return buf;
+}
+
+int use_wifi_mqtt_diag_code(const mqtt_diag_t *d)
+{
+    if (d == NULL) {
+        return 0;
+    }
+    if (d->valid) {
+        if (d->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
+            return d->connect_rc;
+        }
+        if (d->esp_tls_err != 0) {
+            return d->esp_tls_err;
+        }
+        if (d->tls_stack_err != 0) {
+            return d->tls_stack_err;
+        }
+        if (d->cert_flags != 0) {
+            return d->cert_flags;
+        }
+        return d->sock_errno;
+    }
+    return (d->wifi_status != WIFI_STATUS_CONNECTED) ? d->wifi_reason : 0;
+}
+
+bool use_wifi_mqtt_get_diag(mqtt_diag_t *out)
+{
+    wifi_ap_record_t ap;
+    esp_netif_t *netif;
+    esp_netif_ip_info_t ip_info;
+    bool have_err;
+
+    if (out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->wifi_reason = -1;
+
+    taskENTER_CRITICAL(&s_mqtt_diag_mux);
+    have_err = s_mqtt_error_valid;
+    if (have_err) {
+        out->error_type = (int)s_last_mqtt_error.error_type;
+        out->connect_rc = (int)s_last_mqtt_error.connect_return_code;
+        out->esp_tls_err = (int)s_last_mqtt_error.esp_tls_last_esp_err;
+        out->tls_stack_err = s_last_mqtt_error.esp_tls_stack_err;
+        out->cert_flags = s_last_mqtt_error.esp_tls_cert_verify_flags;
+        out->sock_errno = s_last_mqtt_error.esp_transport_sock_errno;
+        out->err_uptime_s = (uint32_t)s_last_mqtt_error_uptime_s;
+    }
+    taskEXIT_CRITICAL(&s_mqtt_diag_mux);
+
+    out->valid = have_err;
+    out->sntp_synced = s_sntp_synced;
+    out->started = (client != NULL);
+    out->connected = (get_mqtt_status() != 0);
+    out->wifi_status = get_wifi_status();
+    out->retry = s_mqtt_retry_num;
+    out->uptime_s = (uint32_t)(esp_timer_get_time() / 1000000ULL);
+    out->wifi_reason = s_last_wifi_disconnect_reason;
+    snprintf(out->ip, sizeof(out->ip), "0.0.0.0");
+
+    netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (netif != NULL && esp_netif_get_ip_info(netif, &ip_info) == ESP_OK) {
+        snprintf(out->ip, sizeof(out->ip), IPSTR, IP2STR(&ip_info.ip));
+    }
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        out->rssi = (int8_t)ap.rssi;
+    }
+    return true;
+}
+
+/* 统一发布入口：失败时打印 topic 和原因，避免 publish 静默丢数据。
+ * 参数与 esp_mqtt_client_publish() 保持一致（client 使用全局句柄）。 */
+int mqtt_publish_checked(const char *topic, const char *data, int len, int qos, int retain)
+{
+    int msg_id = esp_mqtt_client_publish(client, topic, data, len, qos, retain);
+
+#if MQTT_DEBUG_LOG
+    if (msg_id < 0) {
+        ESP_LOGE(TAG, "MQTT publish failed: topic=%s len=%d qos=%d msg_id=%d (%s)",
+                 topic ? topic : "(null)", len, qos, msg_id,
+                 (client == NULL) ? "client not initialized" : "enqueue/send failed");
+    } else if (!get_mqtt_status()) {
+        /* QoS0 在断线时仍会入队（msg_id 可能 >= 0），提示这条数据并未真正发出 */
+        ESP_LOGW(TAG, "MQTT publish while disconnected: topic=%s len=%d qos=%d msg_id=%d",
+                 topic ? topic : "(null)", len, qos, msg_id);
+    }
+#endif /* MQTT_DEBUG_LOG */
+    return msg_id;
 }
 
 
@@ -379,18 +857,30 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     // 建立连接成功
     case MQTT_EVENT_CONNECTED:
         printf("MQTT_client cnnnect ok. \n");
+#if MQTT_DEBUG_LOG
+        ESP_LOGI(TAG, "MQTT connected, retry=%d", s_mqtt_retry_num);
+#endif
         log_heap_info("mqtt_connected");
         ESP_LOGI(TAG, "mqtt_task stack HWM=%u bytes free (task_stack=12K)",
                  (unsigned)task_hwm);
         s_mqtt_retry_num = 0;
+        /* 已重连成功，清掉上一次失败快照，避免下次断连误报旧错误 */
+        taskENTER_CRITICAL(&s_mqtt_diag_mux);
+        s_mqtt_error_valid = false;
+        s_mqtt_error_pending = false;
+        memset(&s_last_mqtt_error, 0, sizeof(s_last_mqtt_error));
+        taskEXIT_CRITICAL(&s_mqtt_diag_mux);
         if(get_one_key_config_wifi_status())
         {
+            /* 新逻辑：先落盘再回 mqttOk —— App 收到 mqttOk 即表示四个字段已持久化。
+             * 内部与 last_saved_* 比较，无变化不写 flash。 */
+            config_save_provision();
            
             wifi_link_event_id = mqtt_ok;
             BaseType_t xStatus = xQueueSend(device_info->wifi.one_key_config.xQueue, &wifi_link_event_id, 0);
             if (xStatus != pdPASS)
             {
-                printf("Could not send to the queue.\r\n");
+                APP_LOG_DEBUG("Could not send to the queue.\r\n");
             }
             set_one_key_config_wifi_status(0);  
         }
@@ -410,21 +900,31 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
 
         sprintf(mc_cli_data_subscribe_topic, "%s/user/cli/get", device_info->aliyun.device_id);
         sprintf(mc_cli_data_publish_topic, "%s/user/mccli/put", device_info->aliyun.device_id);
-        printf("%s\n", user_5s_data_publish_topic);
-        printf("%s\n", user_60s_data_publish_topic);
-        printf("%s\n", user_sa_data_publish_topic);
-        printf("%s\n", user_sleep_data_publish_topic);
-        printf("%s\n", ota_infor_publish_topic);
-        printf("%s\n", mc_cli_data_subscribe_topic);
-        printf("%s\n", mc_cli_data_publish_topic);
-        printf("%s\n", user_cli_data_subscribe_topic);
+        APP_LOG_DEBUG("%s\n", user_5s_data_publish_topic);
+        APP_LOG_DEBUG("%s\n", user_60s_data_publish_topic);
+        APP_LOG_DEBUG("%s\n", user_sa_data_publish_topic);
+        APP_LOG_DEBUG("%s\n", user_sleep_data_publish_topic);
+        APP_LOG_DEBUG("%s\n", ota_infor_publish_topic);
+        APP_LOG_DEBUG("%s\n", mc_cli_data_subscribe_topic);
+        APP_LOG_DEBUG("%s\n", mc_cli_data_publish_topic);
+        APP_LOG_DEBUG("%s\n", user_cli_data_subscribe_topic);
         s_mqtt_sub_cli_msg_id = esp_mqtt_client_subscribe(client, user_cli_data_subscribe_topic, 0);
-        esp_mqtt_client_subscribe(client, ota_upgrade_subscribe_topic, 0);
+#if MQTT_DEBUG_LOG
+        if (s_mqtt_sub_cli_msg_id < 0) {
+            ESP_LOGE(TAG, "MQTT subscribe failed: topic=%s", user_cli_data_subscribe_topic);
+        }
+        int ota_sub_msg_id = esp_mqtt_client_subscribe(client, ota_upgrade_subscribe_topic, 0);
+        if (ota_sub_msg_id < 0) {
+            ESP_LOGE(TAG, "MQTT subscribe failed: topic=%s", ota_upgrade_subscribe_topic);
+        }
+#else
+        (void)esp_mqtt_client_subscribe(client, ota_upgrade_subscribe_topic, 0);
+#endif
         /* 每次 MQTT 连上都上报 OTA 版本，便于涂鸦云端匹配升级任务 */
         sprintf(temp,"{\"id\": \"1\",\"aws_iot\":\"%s\",\"params\": {\"version\": \"%s\",\"module\":\"default\"}}",
                 device_info->aws_iot, device_info->ota.running_version);
-        printf("%s\n",temp);
-        esp_mqtt_client_publish(client, ota_infor_publish_topic, (char *)temp, strlen((char *)temp), 1, 0);
+        APP_LOG_DEBUG("%s\n",temp);
+        mqtt_publish_checked(ota_infor_publish_topic, (char *)temp, strlen((char *)temp), 1, 0);
         /* 传感器模块单独 inform（云端需有 module=sensor） */
         sensor_ota_report_version_on_mqtt();
         if (device_info->ota.flag)
@@ -443,13 +943,28 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     case MQTT_EVENT_DISCONNECTED:
         printf("MQTT_client have disconnected. s_mqtt_retry_num= %d\n",s_mqtt_retry_num);
         set_mqtt_status(0);
+#if MQTT_DEBUG_LOG
+        ESP_LOGW(TAG, "MQTT disconnected, retry=%d", s_mqtt_retry_num);
+        if (s_mqtt_error_pending) {
+            /* DISCONNECTED 事件本身没有原因字段，补打之前 ERROR 事件里的具体原因 */
+            ESP_LOGW(TAG, "MQTT disconnected, last error:");
+            mqtt_log_error_detail(&s_last_mqtt_error);
+            /* 只清 pending 标记；快照保留到下次 CONNECTED，供 BLE(App) 查询 */
+            taskENTER_CRITICAL(&s_mqtt_diag_mux);
+            s_mqtt_error_pending = false;
+            taskEXIT_CRITICAL(&s_mqtt_diag_mux);
+        } else {
+            ESP_LOGW(TAG, "MQTT disconnected without ERROR event (peer closed / keepalive / network)");
+        }
+        log_mqtt_net_context("mqtt_disconnected");
+#endif /* MQTT_DEBUG_LOG */
         if(get_one_key_config_wifi_status())
         {
             wifi_link_event_id = mqtt_fail;
             BaseType_t xStatus = xQueueSend(device_info->wifi.one_key_config.xQueue, &wifi_link_event_id, 0);
             if (xStatus != pdPASS)
             {
-                printf("Could not send to the queue.\r\n");
+                APP_LOG_DEBUG("Could not send to the queue.\r\n");
             }
             // set_one_key_config_wifi_status(0); // 不需要 1. MQTT 断开不能说明 WiFi 参数是有效的,设置为0代表不用保存wifi密码导致
         }
@@ -473,7 +988,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     // 主题订阅成功
     case MQTT_EVENT_SUBSCRIBED:
         if (event->msg_id == s_mqtt_sub_cli_msg_id) {
-            ESP_LOGI(TAG, "cli subscribe ok msg_id=%d", event->msg_id);
+            APP_LOG_DEBUG(TAG, "cli subscribe ok msg_id=%d", event->msg_id);
         }
         break;
     // 取消订阅
@@ -535,7 +1050,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         if (msg&&strstr(msg->topic, user_cli_data_subscribe_topic))
         {
             firstItem = cJSON_Parse((char *)msg->data);
-            printf("%s\n", msg->data);
+            APP_LOG_DEBUG("%s\n", msg->data);
             if (firstItem)
             {
                 cJSON *idItem = cJSON_GetObjectItem(firstItem, "id");
@@ -546,7 +1061,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                 if (idItem == NULL || idItem->valuestring == NULL ||
                     !su3_mqtt_id_belong(idItem->valuestring))
                 {
-                    printf("cli/get id reject: \"%s\" (device=%s)\n",
+                    APP_LOG_DEBUG("cli/get id reject: \"%s\" (device=%s)\n",
                            (idItem && idItem->valuestring) ? idItem->valuestring : "null",
                            device_info->id);
                     cJSON_Delete(firstItem);
@@ -566,7 +1081,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                                 "\"cmd\":\"%s\",\"back\":\"su3 not ready\"}",
                                 mqtt_id, device_info->utc.time_stamp, device_info->aws_iot,
                                 (cmdItem && cmdItem->valuestring) ? cmdItem->valuestring : "");
-                        esp_mqtt_client_publish(client, user_cli_data_publish_topic,
+                        mqtt_publish_checked(user_cli_data_publish_topic,
                                                 (char *)temp, strlen((char *)temp), 0, 0);
                     }
                     else if (cmdItem && cmdItem->valuestring)
@@ -580,7 +1095,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                                     mqtt_id, device_info->utc.time_stamp, device_info->aws_iot,
                                     &cmdItem->valuestring[7], &cmdItem->valuestring[7]);
                             printf("mqtt put %s\n%s\n", user_sleep_data_publish_topic, temp);
-                            esp_mqtt_client_publish(client, user_sleep_data_publish_topic,
+                            mqtt_publish_checked(user_sleep_data_publish_topic,
                                                     (char *)temp, strlen((char *)temp), 0, 0);
                         }
                         su3_mqtt_handle_sensor_cli(mqtt_id, cmdItem->valuestring);
@@ -594,16 +1109,16 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                              (cmdItem && cmdItem->valuestring) ? cmdItem->valuestring : "null",
                              get_mqtt_status());
                     /* deviceCli 仅基座 00 */
-                    if (!(mqtt_id[7] == '0' && mqtt_id[8] == '0'))
+                    if (!(mqtt_id[8] == '0'))
                     {
-                        printf("deviceCli id must be base 00\n");
+                        APP_LOG_DEBUG("deviceCli id must be base 00\n");
                         sprintf(temp,
                                 "{\"id\":\"%s\",\"ts\":%d,\"type\":\"deviceCli\",\"aws_iot\":\"%s\","
                                 "\"cmd\":\"%s\",\"back\":\"id must be base 00\"}",
                                 device_info->id, device_info->utc.time_stamp, device_info->aws_iot,
                                 (cmdItem && cmdItem->valuestring) ? cmdItem->valuestring : "");
-                        printf("%s\n", temp);
-                        esp_mqtt_client_publish(client, user_cli_data_publish_topic,
+                        APP_LOG_DEBUG("%s\n", temp);
+                        mqtt_publish_checked(user_cli_data_publish_topic,
                                                 (char *)temp, strlen((char *)temp), 0, 0);
                     }
                     else if(cmdItem && strstr(cmdItem->valuestring, "dataUpSwitch"))
@@ -620,8 +1135,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                                     "\"cmd\":\"%s\",\"back\":\"ok\"}",
                                     device_info->id, device_info->utc.time_stamp, device_info->aws_iot,
                                     cmdItem->valuestring);
-                            printf("%s\n",temp);
-                            esp_mqtt_client_publish(client, user_cli_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);
+                            APP_LOG_DEBUG("%s\n",temp);
+                            mqtt_publish_checked(user_cli_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);
                     }
                     else if (cmdItem && strstr(cmdItem->valuestring, "currentReport"))
                     {
@@ -630,8 +1145,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                                     "\"cmd\":\"%s\",\"back\":\"%s\"}",
                                     device_info->id, device_info->utc.time_stamp, device_info->aws_iot,
                                     cmdItem->valuestring, device_info->report);
-                            printf("%s\n",temp);
-                            esp_mqtt_client_publish(client, user_cli_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);
+                            APP_LOG_DEBUG("%s\n",temp);
+                            mqtt_publish_checked(user_cli_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);
                     }
                     else if (cmdItem && strstr(cmdItem->valuestring, "otaRollback"))
                     {
@@ -662,8 +1177,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                                     rb_result.target_part,
                                     rb_result.target_ver,
                                     rollback_back);
-                            printf("%s\n", temp);
-                            esp_mqtt_client_publish(client, user_cli_data_publish_topic,
+                            APP_LOG_DEBUG("%s\n", temp);
+                            mqtt_publish_checked(user_cli_data_publish_topic,
                                     (char *)temp, strlen((char *)temp), 0, 0);
                             if (rerr == ESP_OK) {
                                 ota_rollback_restart();
@@ -687,8 +1202,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                                         device_info->id, device_info->utc.time_stamp, device_info->aws_iot,
                                         cmdItem->valuestring);
                             }
-                            printf("%s\n", temp);
-                            esp_mqtt_client_publish(client, user_cli_data_publish_topic,
+                            APP_LOG_DEBUG("%s\n", temp);
+                            mqtt_publish_checked(user_cli_data_publish_topic,
                                                     (char *)temp, strlen((char *)temp), 0, 0);
                     }
                 } else if(typeItem && strstr(typeItem->valuestring, "mcCli"))
@@ -700,7 +1215,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                                 device_info->id,
                                 device_info->utc.time_stamp,
                                 device_info->aws_iot);
-                            esp_mqtt_client_publish(client, user_cli_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);      
+                            mqtt_publish_checked(user_cli_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);
                         }else
                         {
                             secondItem = cJSON_GetObjectItem(firstItem, "cmd");
@@ -720,7 +1235,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                                 {
                                     // for(int i=0;i<cmd_len;i++){printf("%02X ",cmd_bin[i]);}printf("\n\n");
                                     if (xQueueSend(device_info->mqtt_key->xQueue, cmd_bin, 0) != pdPASS) {
-                                        printf("Queue send failed.\r\n");
+                                        APP_LOG_DEBUG("Queue send failed.\r\n");
                                     }
                                 }else{
                                     printf("mqtt head error\n");
@@ -732,7 +1247,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                 }
             }
             else{
-                printf("cJSON_Parse wrong\n");
+                APP_LOG_DEBUG("cJSON_Parse wrong\n");
             }   
         }
         else if (msg&&strstr(msg->topic, ota_upgrade_subscribe_topic))
@@ -745,9 +1260,27 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     // 客户端遇到错误
     case MQTT_EVENT_ERROR:
         ESP_LOGE(TAG, "MQTT_EVENT_ERROR");
+        if (event->error_handle != NULL) {
+            taskENTER_CRITICAL(&s_mqtt_diag_mux);
+            s_last_mqtt_error = *event->error_handle;
+            s_mqtt_error_valid = true;
+            s_mqtt_error_pending = true;
+            s_last_mqtt_error_uptime_s = (int32_t)(esp_timer_get_time() / 1000000ULL);
+            taskEXIT_CRITICAL(&s_mqtt_diag_mux);
+        }
+#if MQTT_DEBUG_LOG
+        mqtt_log_error_detail(event->error_handle);
+        log_mqtt_net_context("mqtt_error");
+#endif /* MQTT_DEBUG_LOG */
+        break;
+    case MQTT_EVENT_BEFORE_CONNECT:
+#if MQTT_DEBUG_LOG
+    ESP_LOGI(TAG, "MQTT connecting to broker host=%s (retry=%d)",
+             mqtt_connect_aws_url, s_mqtt_retry_num);
+#endif
         break;
     default:
-        printf("Other event id:%d \n", event->event_id);
+        APP_LOG_DEBUG("Other event id:%d \n", event->event_id);
         break;
     }
 }
@@ -822,6 +1355,12 @@ void use_wifi_mqtt_init_and_start_after_time_sync(void)
         esp_mqtt_client_destroy(client);
         client = NULL;
     }
+    /* 重建客户端：旧错误快照不再属于本次连接，清空避免 BLE 查询到过期原因 */
+    taskENTER_CRITICAL(&s_mqtt_diag_mux);
+    s_mqtt_error_valid = false;
+    s_mqtt_error_pending = false;
+    memset(&s_last_mqtt_error, 0, sizeof(s_last_mqtt_error));
+    taskEXIT_CRITICAL(&s_mqtt_diag_mux);
     aws_mqtt_server();
     if (client == NULL) {
         ESP_LOGE(TAG, "MQTT client init failed");
@@ -833,6 +1372,9 @@ void use_wifi_mqtt_init_and_start_after_time_sync(void)
     }
 }
 
+#if 0 // ===== 旧逻辑：仅更新 aws_url 时单独落盘并重建 MQTT。
+// App 现固定四字段一起下发；aws_url 变化由 GOT_IP 中 mqtt_client_url_stale() 重建客户端，
+// 落盘统一走 config_save_provision() =====
 /**
  * 仅更新 aws_url：单独写 NVS(config_cfg/aws_url) 并重建 MQTT 客户端。
  * 不做任何 WiFi 断开/重启动作。
@@ -869,9 +1411,10 @@ void use_wifi_update_aws_url_only(void)
         use_wifi_mqtt_init_and_start_after_time_sync();
     } else {
         /* 未联网：不打断当前流程，等网络就绪后按新地址建连 */
-        ESP_LOGI(TAG, "wifi not ready, new aws_url takes effect when network up");
+        APP_LOG_DEBUG(TAG, "wifi not ready, new aws_url takes effect when network up");
     }
 }
+#endif
 
 void initialize_wifi(void)
 {
@@ -907,10 +1450,10 @@ void initialize_wifi(void)
     ESP_ERROR_CHECK(esp_wifi_start());
 #if defined(CONFIG_BT_ENABLED) && CONFIG_BT_ENABLED
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MIN_MODEM));
-    ESP_LOGI(TAG, "wifi ps=WIFI_PS_MIN_MODEM（BT 已启用，不可用 PS_NONE）");
+    APP_LOG_DEBUG(TAG, "wifi ps=WIFI_PS_MIN_MODEM（BT 已启用，不可用 PS_NONE）");
 #else
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    ESP_LOGI(TAG, "wifi ps=WIFI_PS_NONE（未启用 BT）");
+    APP_LOG_DEBUG(TAG, "wifi ps=WIFI_PS_NONE（未启用 BT）");
 #endif
     ESP_LOGI(TAG, "wifi_init_sta finished.（获 IP 后 SNTP→MQTT，见 start_sntp_once/on_sntp_synced）");
 }

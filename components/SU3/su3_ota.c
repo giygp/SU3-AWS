@@ -16,6 +16,10 @@
 
 static const char *TAG = "su3_ota";
 
+#ifndef APP_LOG_DEBUG
+#define APP_LOG_DEBUG(...) do { } while (0)
+#endif
+
 #define SU3_OTA_CHUNK           128U
 #define SU3_OTA_DATA_PDU_LEN    0x83U /* 0x01 + seq(2) + 128 */
 #define SU3_OTA_ERASE_TIMEOUT_MS 12000U
@@ -206,7 +210,7 @@ static esp_err_t ota_set_mode3(su3_addr_t biz_dest)
             continue;
         }
         if (err == ESP_OK && strncmp(rsp, "ok", 2) == 0) {
-            printf("su3_ota: set mode 3 ok\n");
+            APP_LOG_DEBUG("su3_ota: set mode 3 ok\n");
             /* 单总线双地址：另一侧也进升级态（忽略失败） */
             other = (biz_dest == su3_side_to_addr(SU3_SIDE_LEFT))
                         ? su3_side_to_addr(SU3_SIDE_RIGHT)
@@ -251,7 +255,7 @@ static esp_err_t ota_transfer(su3_addr_t biz_dest, const uint8_t *fw, size_t fw_
 
     s_ota.expect_src = dst_ota;
     s_ota_peer = dst_ota;
-    printf("su3_ota: flash start len=%u pkts=%u\n",
+    APP_LOG_DEBUG("su3_ota: flash start len=%u pkts=%u\n",
            (unsigned)fw_len, (unsigned)pkt_total);
 
     for (erase_round = 0; erase_round <= SU3_OTA_ERASE_RESTART; erase_round++) {
@@ -277,7 +281,7 @@ static esp_err_t ota_transfer(su3_addr_t biz_dest, const uint8_t *fw, size_t fw_
         if (s_ota_peer != 0 && s_ota_peer != dst_ota) {
             dst_ota = s_ota_peer;
         }
-        printf("su3_ota: erase ok peer=0x%02X\n", dst_ota);
+        APP_LOG_DEBUG("su3_ota: erase ok peer=0x%02X\n", dst_ota);
 
         /* d. 数据包：0x01 + seq(LE) + 128B（不足填 0xFF） */
         for (pkt_idx = 0; pkt_idx < pkt_total; pkt_idx++) {
@@ -323,7 +327,7 @@ static esp_err_t ota_transfer(su3_addr_t biz_dest, const uint8_t *fw, size_t fw_
                 uint32_t pct = ((uint32_t)(pkt_idx + 1U) * 100U) / (uint32_t)pkt_total;
                 if (pct >= last_log_pct + 25U || (pkt_idx + 1U) == pkt_total) {
                     last_log_pct = pct;
-                    printf("su3_ota: flash %u%%\n", (unsigned)pct);
+                    APP_LOG_DEBUG("su3_ota: flash %u%%\n", (unsigned)pct);
                 }
             }
         }
@@ -343,7 +347,7 @@ static esp_err_t ota_transfer(su3_addr_t biz_dest, const uint8_t *fw, size_t fw_
                 return err;
             }
             if (status == 0x00U) {
-                printf("su3_ota: flash finish ok\n");
+                APP_LOG_DEBUG("su3_ota: flash finish ok\n");
                 return ESP_OK;
             }
             if (status == 0x01U) {

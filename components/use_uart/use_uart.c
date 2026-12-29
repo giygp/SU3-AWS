@@ -159,12 +159,12 @@ uint8_t syncCalcCheckSum_mfpqueue(const uint8_t *data, uint8_t len)
 void  Debug_printf_buff(uint8_t *buff ,uint16_t len)
 {
 	int i = 0;
-	printf("\r\n");
+	APP_LOG_DEBUG("\r\n");
 	for(i = 0; i < len ;i++)
 	{
-		printf("%02X ",buff[i]);
+		APP_LOG_DEBUG("%02X ",buff[i]);
 	}
-	printf("\r\n");
+	APP_LOG_DEBUG("\r\n");
 }
 
 
@@ -174,7 +174,7 @@ void  Debug_printf_buff(uint8_t *buff ,uint16_t len)
 */
 void mfp_dateSend(void)
 {   
-     printf("mfp_dateSend\n");
+     APP_LOG_DEBUG("mfp_dateSend\n");
     // Debug_printf_buff(g_Sync_TX.rawData,g_Sync_TX.Syncdata.length+3);
     uart_flush(ECHO_UART_PORT_NUM);
     gpio_set_level(UART_CTR, 0);
@@ -267,7 +267,7 @@ void spi_init(void) {
     }
 
     spi_initialized = true;  // 设置标志，标记 SPI 已初始化
-    ESP_LOGI("SPI", "SPI bus initialized successfully");
+    APP_LOG_DEBUG("SPI", "SPI bus initialized successfully");
 }
 
 

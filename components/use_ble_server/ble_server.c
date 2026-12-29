@@ -409,6 +409,10 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
             uint8_t qbuf[512];
             size_t copy_len = param->write.len;
 
+            ESP_LOGI(GATTS_TABLE_TAG, "BLE downlink len=%u: %.*s",
+                     (unsigned)param->write.len, (int)param->write.len,
+                     (const char *)param->write.value);
+
             if (copy_len >= sizeof(qbuf)) {
                 copy_len = sizeof(qbuf) - 1U;
             }
@@ -445,7 +449,7 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
             esp_ble_gap_disconnect(param->connect.remote_bda);
             break;
         }
-        ESP_LOGI(GATTS_TABLE_TAG, "CONNECT conn_id=%u count=%u",
+        APP_LOG_DEBUG(GATTS_TABLE_TAG, "CONNECT conn_id=%u count=%u",
                  param->connect.conn_id, device_info->ble->conn_count);
         set_ble_status(1);
         device_info->ble->gatts_if = gatts_if;
@@ -462,7 +466,7 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
     }
     case ESP_GATTS_DISCONNECT_EVT:
         ble_conn_remove(param->disconnect.conn_id);
-        ESP_LOGI(GATTS_TABLE_TAG, "DISCONNECT conn_id=%u reason=0x%x count=%u",
+        APP_LOG_DEBUG(GATTS_TABLE_TAG, "DISCONNECT conn_id=%u reason=0x%x count=%u",
                  param->disconnect.conn_id, param->disconnect.reason,
                  device_info->ble->conn_count);
         set_ble_status(device_info->ble->conn_count > 0 ? 1 : 0);

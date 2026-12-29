@@ -18,6 +18,7 @@
 #include "esp_rom_gpio.h"
 
 static const char *TAG = "common";
+static const char *FLASH_LOG_TAG = "flash";
 
 device_info_t *device_info;
 qs_pb_msg_sensor_5sec_info *user_5s_sensor_info;
@@ -30,8 +31,11 @@ char last_saved_ssid[32] = {0};
 char last_saved_passwd[64] = {0};
 /** 已写入 NVS 的 aws_url 缓存：WiFi 重连时仅当值变化才写 flash，避免磨损 */
 char last_saved_aws_url[96] = {0};
+/** 已写入 NVS 的 aws_iot 缓存（新配网逻辑：四键统一落盘，用于 changed 判断） */
+char last_saved_aws_iot[16] = {0};
 MFPData_t 		g_MFPData_t; 	// MFP数据结构体（间隔时间之类的）
 
+#if 0 // ===== 旧逻辑：aws_iot 收到即单独写 NVS，已由下方 config_save_provision() 统一替代 =====
 void save_aws_iot_to_nvs(void)
 {
 	nvs_handle h;
@@ -53,10 +57,72 @@ void save_aws_iot_to_nvs(void)
 		if (err != ESP_OK) {
 			ESP_LOGE(TAG, "save aws_iot: nvs_commit fail %s", esp_err_to_name(err));
 		} else {
-			ESP_LOGI(TAG, "aws_iot saved: %s", device_info->aws_iot);
+			ESP_LOGI(FLASH_LOG_TAG, "aws_iot saved: %s", device_info->aws_iot);
 		}
 	}
 	nvs_close(h);
+}
+
+#endif /* 旧 save_aws_iot_to_nvs */
+
+/**
+ * 配网字段统一落盘（新逻辑）：ssid / passwd / aws_url / aws_iot 四个键一次写入。
+ * 仅在配网流程中 MQTT 连接成功时调用（use_wifi.c MQTT_EVENT_CONNECTED），
+ * 保证 Flash 里永远是"最后一次完整可用"的配置；WiFi/MQTT 任一失败则不落盘，
+ * 重启后自动回滚到上一次配置。与 last_saved_* 比较，无变化不写 flash。
+ */
+void config_save_provision(void)
+{
+    nvs_handle h;
+    esp_err_t err;
+
+    if (device_info == NULL) {
+        return;
+    }
+
+    bool ssid_changed   = strcmp(last_saved_ssid,   device_info->wifi.one_key_config.ssid) != 0;
+    bool passwd_changed = strcmp(last_saved_passwd, device_info->wifi.one_key_config.passwd) != 0;
+    bool url_changed    = strcmp(last_saved_aws_url, device_info->aws_url) != 0;
+    bool iot_changed    = strcmp(last_saved_aws_iot, device_info->aws_iot) != 0;
+    if (!ssid_changed && !passwd_changed && !url_changed && !iot_changed) {
+        ESP_LOGI(FLASH_LOG_TAG, "provision config unchanged, skip NVS write");
+        return;
+    }
+
+    err = nvs_open("config_cfg", NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "provision save: nvs_open fail %s", esp_err_to_name(err));
+        return;
+    }
+
+    bool ok = true;
+    err = nvs_set_str(h, "wifiSsid", device_info->wifi.one_key_config.ssid);
+    if (err != ESP_OK) { ok = false; ESP_LOGE(TAG, "provision save: wifiSsid fail %s", esp_err_to_name(err)); }
+    err = nvs_set_str(h, "wifiPasswd", device_info->wifi.one_key_config.passwd);
+    if (err != ESP_OK) { ok = false; ESP_LOGE(TAG, "provision save: wifiPasswd fail %s", esp_err_to_name(err)); }
+    err = nvs_set_str(h, "aws_url", device_info->aws_url);
+    if (err != ESP_OK) { ok = false; ESP_LOGE(TAG, "provision save: aws_url fail %s", esp_err_to_name(err)); }
+    err = nvs_set_str(h, "aws_iot", device_info->aws_iot);
+    if (err != ESP_OK) { ok = false; ESP_LOGE(TAG, "provision save: aws_iot fail %s", esp_err_to_name(err)); }
+
+    if (ok) {
+        err = nvs_commit(h);
+        if (err != ESP_OK) {
+            ok = false;
+            ESP_LOGE(TAG, "provision save: nvs_commit fail %s", esp_err_to_name(err));
+        }
+    }
+    nvs_close(h);
+
+    if (!ok) {
+        return;
+    }
+    strncpy(last_saved_ssid,    device_info->wifi.one_key_config.ssid,   sizeof(last_saved_ssid) - 1U);
+    strncpy(last_saved_passwd,  device_info->wifi.one_key_config.passwd, sizeof(last_saved_passwd) - 1U);
+    strncpy(last_saved_aws_url, device_info->aws_url,                    sizeof(last_saved_aws_url) - 1U);
+    strncpy(last_saved_aws_iot, device_info->aws_iot,                    sizeof(last_saved_aws_iot) - 1U);
+    ESP_LOGI(FLASH_LOG_TAG, "provision saved to NVS: ssid=%s aws_url=%s aws_iot=%s",
+             device_info->wifi.one_key_config.ssid, device_info->aws_url, device_info->aws_iot);
 }
 
 void print_nvs_usage()
@@ -129,7 +195,7 @@ void log_heap_info(const char *where)
 	size_t free_spiram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
 	size_t largest_spiram = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
 
-	ESP_LOGI(TAG,
+	APP_LOG_DEBUG(TAG,
 		 "[mem] %s | heap free=%u min_ever=%u | "
 		 "internal free=%u largest=%u | dma free=%u largest=%u | "
 		 "spiram free=%u largest=%u",
@@ -158,7 +224,7 @@ static void read_aliyun_config(void)
 			memcpy(device_info->id, dev_id, strlen(dev_id));
 			memcpy(device_info->aliyun.device_id, dev_id, strlen(dev_id));
 			printf("Device Id(storage @0): %s\n", dev_id);
-			printf("s11\n");
+			APP_LOG_DEBUG("s11\n");
 		}
 		else
 		{
@@ -166,14 +232,14 @@ static void read_aliyun_config(void)
 			memcpy(device_info->id, DEVEICE_ID, strlen(DEVEICE_ID));
 			memcpy(device_info->aliyun.device_id, DEVEICE_ID, strlen(DEVEICE_ID));
 			printf("storage empty, use default Device Id\n");
-			printf("s22\n");
+			APP_LOG_DEBUG("s22\n");
 		}
 	}else
 	{
 		//设备id设置
 		memcpy(device_info->id, DEVEICE_ID, strlen(DEVEICE_ID));
 		memcpy(device_info->aliyun.device_id, DEVEICE_ID, strlen(DEVEICE_ID));	
-		printf("s22\n");	
+		APP_LOG_DEBUG("s22\n");	
 	}
 	printf("device id: %s \n", device_info->aliyun.device_id);
 }
@@ -274,7 +340,7 @@ void config_store_to_flash(void)
 	// if(strstr(out_value, DEVEICE_ID))
 	if(strstr(out_value, "config_1bc"))    //esp32 flash中已经存在相应参数，读取参数
 	{
-		ESP_LOGI(TAG, "read nvs config now... \n");
+		ESP_LOGI(FLASH_LOG_TAG, "read nvs config now... \n");
 		len = sizeof(out_value);
 		ESP_ERROR_CHECK(nvs_get_str(nvs_config_handler, "wifiSsid", out_value, &len));
 		memcpy(device_info->wifi.one_key_config.ssid, out_value, len);
@@ -292,7 +358,7 @@ void config_store_to_flash(void)
 			/* first boot after upgrade: persist the default AWS endpoint */
 			ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "aws_url", device_info->aws_url));
 		}
-		ESP_LOGI(TAG, "aws_url= %s", device_info->aws_url);
+		ESP_LOGI(FLASH_LOG_TAG, "aws_url= %s", device_info->aws_url);
 
 		/* aws_iot：flash 无值则置空字符串 */
 		len = sizeof(out_value);
@@ -304,7 +370,7 @@ void config_store_to_flash(void)
 		} else {
 			device_info->aws_iot[0] = '\0';
 		}
-		ESP_LOGI(TAG, "aws_iot= %s",
+		ESP_LOGI(FLASH_LOG_TAG, "aws_iot= %s",
 		         device_info->aws_iot[0] ? device_info->aws_iot : "(empty)");
 
 		size_t snore_param_size = sizeof(snore_parameters_t);
@@ -315,7 +381,7 @@ void config_store_to_flash(void)
         }
         else
         {
-            ESP_LOGI(TAG, "snore param loaded from flash");
+            ESP_LOGI(FLASH_LOG_TAG, "snore param loaded from flash");
         }
 		// memcpy(device_info->wifi.one_key_config.ssid, "kakakaka", 9);
 		// memcpy(device_info->wifi.one_key_config.passwd, "77885522", 9);
@@ -324,8 +390,9 @@ void config_store_to_flash(void)
 		strncpy(last_saved_ssid, device_info->wifi.one_key_config.ssid, sizeof(last_saved_ssid));
 		strncpy(last_saved_passwd, device_info->wifi.one_key_config.passwd, sizeof(last_saved_passwd));
 		strncpy(last_saved_aws_url, device_info->aws_url, sizeof(last_saved_aws_url));
-        printf("In common last_saved_ssid = %s\r\n",last_saved_ssid);
-		ESP_LOGI(TAG, "ssid= %s, passwd = %s", device_info->wifi.one_key_config.ssid, device_info->wifi.one_key_config.passwd); 
+		strncpy(last_saved_aws_iot, device_info->aws_iot, sizeof(last_saved_aws_iot));
+        APP_LOG_DEBUG("In common last_saved_ssid = %s\r\n",last_saved_ssid);
+		ESP_LOGI(FLASH_LOG_TAG, "ssid= %s, passwd = %s", device_info->wifi.one_key_config.ssid, device_info->wifi.one_key_config.passwd); 
 //阿里云三元素每次从.bin文件读取，不再从flash读取
 // #if ALIYUN_BURN		
 // 		len = sizeof(out_value);
@@ -372,12 +439,12 @@ void config_store_to_flash(void)
 		} else {
 			memcpy(device_info->report, "NONE", 5);
 		}
-		ESP_LOGI(TAG, "report_L= %s", device_info->report);
+		ESP_LOGI(FLASH_LOG_TAG, "report_L= %s", device_info->report);
 
 		len = sizeof(out_value);
 		memset(out_value, 0, sizeof(out_value));
 		err = nvs_get_str(nvs_config_handler, "report_R", out_value, &len);
-		ESP_LOGI(TAG, "report_R= %s",
+		ESP_LOGI(FLASH_LOG_TAG, "report_R= %s",
 		         (err == ESP_OK && out_value[0] != '\0') ? out_value : "NONE");
 
 		len = sizeof(out_value);
@@ -387,7 +454,7 @@ void config_store_to_flash(void)
 		if (err == ESP_OK && out_value[0] != '\0') {
 			strncpy(device_info->sensor_ver, out_value, sizeof(device_info->sensor_ver) - 1U);
 		}
-		ESP_LOGI(TAG, "sensor_ver= %s",
+		ESP_LOGI(FLASH_LOG_TAG, "sensor_ver= %s",
 		         device_info->sensor_ver[0] ? device_info->sensor_ver : "(empty)");
 
 		printf("snore: up_hold_time_s = %d, threshold_5s = %d, threshold = %d, pwm = %d, tmr = %d\n",
@@ -397,11 +464,11 @@ void config_store_to_flash(void)
 																									device_info->snore->snore_parameters.pwm,
 																									device_info->snore->snore_parameters.tmr);
 
-		ESP_LOGI(TAG, "read nvs config ok... \n");
+		ESP_LOGI(FLASH_LOG_TAG, "read nvs config ok... \n");
 	}
 	else
 	{
-		ESP_LOGI(TAG, "nvs config init now... \n");    //esp32 flash中不存在相应参数，将默认参数存入
+		ESP_LOGI(FLASH_LOG_TAG, "nvs config init now... \n");    //esp32 flash中不存在相应参数，将默认参数存入
 		ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "wifiSsid", device_info->wifi.one_key_config.ssid));
 		ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "wifiPasswd", device_info->wifi.one_key_config.passwd));
 		ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "aws_url", device_info->aws_url));
@@ -409,7 +476,7 @@ void config_store_to_flash(void)
 		ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "aws_iot", device_info->aws_iot));
 
 
-		ESP_LOGI(TAG, "write default snore param to flash...");
+		ESP_LOGI(FLASH_LOG_TAG, "write default snore param to flash...");
         ESP_ERROR_CHECK(nvs_set_blob(nvs_config_handler, "snore_param",  &device_info->snore->snore_parameters, sizeof(snore_parameters_t)));
 		printf("snore: up_hold_time_s = %d, threshold_5s = %d, threshold = %d, pwm = %d, tmr = %d\n",
 																									device_info->snore->snore_parameters.up_hold_time_s,
@@ -442,8 +509,9 @@ void config_store_to_flash(void)
 	strncpy(last_saved_ssid, device_info->wifi.one_key_config.ssid, sizeof(last_saved_ssid));
 	strncpy(last_saved_passwd, device_info->wifi.one_key_config.passwd, sizeof(last_saved_passwd));
 	strncpy(last_saved_aws_url, device_info->aws_url, sizeof(last_saved_aws_url));
-	ESP_LOGI(TAG, "ssid= %s, passwd = %s", device_info->wifi.one_key_config.ssid, device_info->wifi.one_key_config.passwd);
-	ESP_LOGI(TAG, "otaFlag= %d, version = %s", device_info->ota.flag, device_info->ota.running_version);
+	strncpy(last_saved_aws_iot, device_info->aws_iot, sizeof(last_saved_aws_iot));
+	ESP_LOGI(FLASH_LOG_TAG, "ssid= %s, passwd = %s", device_info->wifi.one_key_config.ssid, device_info->wifi.one_key_config.passwd);
+	ESP_LOGI(FLASH_LOG_TAG, "otaFlag= %d, version = %s", device_info->ota.flag, device_info->ota.running_version);
 }
 
 static void led_init(void)
@@ -483,19 +551,19 @@ static void su3_pwr_en_init(void)
 	su3_pwr_cycle();
 	/* 错峰：等传感器上电电流回落后再启 BLE/WiFi，减轻 brownout（过短易整机重启） */
 	vTaskDelay(pdMS_TO_TICKS(10000));
-	ESP_LOGI(TAG, "SU3 power settle 10000ms done");
+	APP_LOG_DEBUG(TAG, "SU3 power settle 10000ms done");
 }
 
 void su3_pwr_off(void)
 {
 	gpio_set_level(SU3_PWR_EN_GPIO, 0);
-	ESP_LOGI(TAG, "SU3 power GPIO%d = 0 (off)", SU3_PWR_EN_GPIO);
+	APP_LOG_DEBUG(TAG, "SU3 power GPIO%d = 0 (off)", SU3_PWR_EN_GPIO);
 }
 
 void su3_pwr_on(void)
 {
 	gpio_set_level(SU3_PWR_EN_GPIO, 1);
-	ESP_LOGI(TAG, "SU3 power GPIO%d = 1 (on)", SU3_PWR_EN_GPIO);
+	APP_LOG_DEBUG(TAG, "SU3 power GPIO%d = 1 (on)", SU3_PWR_EN_GPIO);
 }
 
 void su3_pwr_gpio_query(char *out, size_t out_len)
@@ -507,7 +575,7 @@ void su3_pwr_gpio_query(char *out, size_t out_len)
 	}
 	lv = gpio_get_level(SU3_PWR_EN_GPIO);
 	snprintf(out, out_len, "%s", lv ? "high" : "low");
-	ESP_LOGI(TAG, "SU3 power GPIO%d query = %d (%s)", SU3_PWR_EN_GPIO, lv,
+	APP_LOG_DEBUG(TAG, "SU3 power GPIO%d query = %d (%s)", SU3_PWR_EN_GPIO, lv,
 	         lv ? "high" : "low");
 }
 

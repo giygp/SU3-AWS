@@ -14,6 +14,17 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "esp_log.h"
+
+/* 项目级调试日志开关：0 时关闭非白名单 INFO/DEBUG 日志。
+ * 初始化、BLE 收发、MQTT、flash 读写等关键日志仍保留原有调用。 */
+#define APP_DEBUG_LOG_ENABLED                    0
+
+#if APP_DEBUG_LOG_ENABLED
+#define APP_LOG_DEBUG(...)                       ESP_LOGI(__VA_ARGS__)
+#else
+#define APP_LOG_DEBUG(...)                       do { } while (0)
+#endif
 
 /*-----------传感器类型------------------------*/
 #define BLE_TEST                                   0
@@ -649,7 +660,14 @@ uint8_t get_one_key_config_wifi_status(void);
 void set_one_key_config_wifi_status(uint8_t value);
 
 /** 单独把 device_info->aws_iot 写入 NVS(config_cfg/aws_iot)，失败仅打日志不阻塞 */
-void save_aws_iot_to_nvs(void);
+// void save_aws_iot_to_nvs(void);   /* 旧逻辑：已由 config_save_provision() 替代 */
+
+/**
+ * 新配网逻辑：ssid/passwd/aws_url/aws_iot 四键一次写入 NVS。
+ * 仅在配网流程中 MQTT 连接成功后调用（见 use_wifi.c MQTT_EVENT_CONNECTED）。
+ * 内部与 last_saved_* 比较，无变化不写 flash。
+ */
+void config_save_provision(void);
 
 /** 打印堆内存：内部 RAM / DMA / PSRAM，where 为场景标签 */
 void log_heap_info(const char *where);

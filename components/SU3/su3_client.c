@@ -18,6 +18,10 @@
 
 static const char *TAG = "su3_client";
 
+#ifndef APP_LOG_DEBUG
+#define APP_LOG_DEBUG(...) do { } while (0)
+#endif
+
 #define SU3_RX_CHUNK           256
 #define SU3_TX_FRAME_MAX       192
 #define SU3_CLI_IDLE_MS        100U   /* list 多帧：距上次收包空闲即结束 */
@@ -67,7 +71,7 @@ static void su3_store_peer_id(su3_addr_t src, const char *device_id)
     }
     strncpy(s_peer_id[side], device_id, sizeof(s_peer_id[side]) - 1U);
     s_peer_id[side][sizeof(s_peer_id[side]) - 1U] = '\0';
-    ESP_LOGD(TAG, "peer_id learn side=%d src=0x%02X id=\"%s\"",
+    APP_LOG_DEBUG(TAG, "peer_id learn side=%d src=0x%02X id=\"%s\"",
              (int)side, src, s_peer_id[side]);
 }
 
@@ -103,7 +107,7 @@ void su3_set_cli_device_id(const char *device_id)
         strncpy(s_peer_id[i], s_cfg.device_id, sizeof(s_peer_id[i]) - 1U);
         s_peer_id[i][sizeof(s_peer_id[i]) - 1U] = '\0';
     }
-    ESP_LOGI(TAG, "cli device_id shared=\"%s\"", s_cfg.device_id);
+    APP_LOG_DEBUG(TAG, "cli device_id shared=\"%s\"", s_cfg.device_id);
 }
 
 static void pending_clear(void)
@@ -197,20 +201,20 @@ static void su3_on_pdu(const su3_pdu_info_t *pdu, void *user)
         memset(devid, 0, sizeof(devid));
         if (su3_proto_decode_cli(pdu->pb_data, pdu->pb_len, cmd, sizeof(cmd),
                                  devid, sizeof(devid)) != ESP_OK) {
-            printf("cli decode fail src=0x%02X dst=0x%02X pb_len=%u hex:",
+            APP_LOG_DEBUG("cli decode fail src=0x%02X dst=0x%02X pb_len=%u hex:",
                    pdu->src_addr, pdu->dst_addr, (unsigned)pdu->pb_len);
             {
                 size_t i;
                 size_t n = pdu->pb_len < 32U ? pdu->pb_len : 32U;
                 for (i = 0; i < n; i++) {
-                    printf(" %02X", pdu->pb_data[i]);
+                    APP_LOG_DEBUG(" %02X", pdu->pb_data[i]);
                 }
             }
-            printf("\n");
+            APP_LOG_DEBUG("\n");
             return;
         }
         /* list 等多行文本用 printf，避免 ESP_LOG 把换行拆成多条日志头 */
-        printf("cli rx src=0x%02X dst=0x%02X len=%u devid=\"%s\" cmd=\"%s\"\n",
+        APP_LOG_DEBUG("cli rx src=0x%02X dst=0x%02X len=%u devid=\"%s\" cmd=\"%s\"\n",
                pdu->src_addr, pdu->dst_addr, (unsigned)pdu->pb_len,
                devid[0] ? devid : "", cmd);
         su3_store_peer_id(pdu->src_addr, devid);
@@ -248,7 +252,7 @@ static void su3_on_pdu(const su3_pdu_info_t *pdu, void *user)
         return;
     }
 
-    printf("su3 rx topic=%u src=0x%02X dst=0x%02X pb_len=%u\n",
+    APP_LOG_DEBUG("su3 rx topic=%u src=0x%02X dst=0x%02X pb_len=%u\n",
            (unsigned)pdu->topic, pdu->src_addr, pdu->dst_addr, (unsigned)pdu->pb_len);
     if (s_handlers.on_topic != NULL)
     {
@@ -305,7 +309,7 @@ static esp_err_t su3_send_cli_pdu(su3_addr_t dest, const char *cmd)
     esp_err_t err;
     const char *devid = su3_device_id_for_dest(dest);
 
-    ESP_LOGD(TAG, "cli TX dest=0x%02X device_id=\"%s\" cmd=\"%s\"",
+    APP_LOG_DEBUG(TAG, "cli TX dest=0x%02X device_id=\"%s\" cmd=\"%s\"",
              dest, devid ? devid : "", cmd ? cmd : "");
 
     err = su3_proto_encode_cli(devid, su3_now_ts(), cmd,
@@ -342,7 +346,7 @@ static void su3_check_list_idle(void)
         TickType_t now = xTaskGetTickCount();
         if ((now - s_pending.last_feed_tick) >= pdMS_TO_TICKS(SU3_CLI_IDLE_MS)) {
             s_pending.active = false;
-            ESP_LOGI(TAG, "list idle-done src=0x%02X len=%u",
+            APP_LOG_DEBUG(TAG, "list idle-done src=0x%02X len=%u",
                      s_pending.expect_src, (unsigned)s_pending.rsp_len);
             if (s_pending.done) {
                 xSemaphoreGive(s_pending.done);
@@ -359,7 +363,7 @@ static void su3_rx_task(void *arg)
     TickType_t last_stat = xTaskGetTickCount();
     (void)arg;
 
-    ESP_LOGI(TAG, "rx task start");
+    APP_LOG_DEBUG(TAG, "rx task start");
     while (1) {
         int n = uart_read_bytes(s_cfg.uart_port, chunk, sizeof(chunk), pdMS_TO_TICKS(20));
         if (n > 0) {
@@ -473,7 +477,7 @@ esp_err_t su3_init(const su3_config_t *cfg)
 
     su3_ota_init();
     s_ready = true;
-    ESP_LOGI(TAG, "su3_init ok uart=%d baud=%d self=0x%02X L=0x%02X R=0x%02X pins tx=%d rx=%d",
+    APP_LOG_DEBUG(TAG, "su3_init ok uart=%d baud=%d self=0x%02X L=0x%02X R=0x%02X pins tx=%d rx=%d",
              (int)s_cfg.uart_port, s_cfg.baud_rate, s_cfg.self_addr,
              s_cfg.addr_left, s_cfg.addr_right, s_cfg.tx_pin, s_cfg.rx_pin);
     return ESP_OK;
@@ -584,7 +588,7 @@ esp_err_t su3_cli_exec(su3_addr_t dest, const char *cmd,char *rsp, size_t rsp_le
     xSemaphoreTake(s_pending_mutex, portMAX_DELAY);
     pending_clear();
     xSemaphoreGive(s_pending_mutex);
-    ESP_LOGD(TAG, "cli_exec OK dest=0x%02X cmd=\"%s\" back=\"%.64s\"",
+    APP_LOG_DEBUG(TAG, "cli_exec OK dest=0x%02X cmd=\"%s\" back=\"%.64s\"",
              dest, cmd, rsp);
     return ESP_OK;
 }
